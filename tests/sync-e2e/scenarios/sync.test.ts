@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createVault, signUp, type TestVault } from "../harness/account";
 import { Device } from "../harness/device";
 import { startServer, type Runtime, type TestServer } from "../harness/server";
@@ -97,6 +97,93 @@ for (const runtime of runtimes) describe(`encrypted sync (${runtime})`, () => {
     await stable();
   });
 
+  it("skips excluded attachment and folder downloads and catches up when the device reconnects at the same cursor", async () => {
+    b.updateFileRules({ includePdf: false, excludedFolders: ["Archive"] });
+    await a.connect();
+    await a.write("paper.pdf", "desktop PDF");
+    await a.write("Archive/notes.md", "archived");
+    await a.write("today.md", "visible");
+    await settle(a);
+    await b.connect();
+    await settle(b);
+    expect(b.network.downloads).toHaveLength(1);
+    expect(await b.vault.readText("today.md")).toBe("visible");
+    expect(await b.vault.exists("paper.pdf")).toBe(false);
+    expect(await b.vault.exists("Archive/notes.md")).toBe(false);
+    expect(await b.store.getCursor()).toBe(await a.store.getCursor());
+    await b.disconnect();
+
+    b.updateFileRules({ includePdf: true });
+    await b.connect();
+    await expect.poll(() => b.vault.exists("paper.pdf")).toBe(true);
+    expect(await b.vault.readText("paper.pdf")).toBe("desktop PDF");
+    expect(await b.vault.exists("Archive/notes.md")).toBe(false);
+    expect(b.network.downloads).toHaveLength(2);
+  });
+
+  it("keeps a phone edit through a failed inclusion scan and a subsequent realtime update", async () => {
+    await seed("paper.pdf", "base");
+    b.updateFileRules({ includePdf: false });
+    await a.connect();
+    await a.write("paper.pdf", "desktop edit");
+    await settle(a);
+    await b.connect();
+    await settle(b);
+    await b.vault.writeText("paper.pdf", "phone-only edit");
+    await b.vault.writeText("unrelated.md", "unreadable during scan");
+    const read = b.vault.readBytes.bind(b.vault);
+    const faultyDisk = vi.spyOn(b.vault, "readBytes").mockImplementation(async (path) => {
+      if (path === "unrelated.md") throw new Error("disk read failed");
+      return read(path);
+    });
+    b.updateFileRules({ includePdf: true });
+    await expect(b.engine.reconcileOnce()).rejects.toThrow("disk read failed");
+    const downloads = b.network.downloads.length;
+    await a.write("other.md", "new realtime update");
+    await settle(a);
+    await expect.poll(() => b.errors.some((error) => String(error).includes("disk read failed"))).toBe(true);
+    expect(await b.vault.readText("paper.pdf")).toBe("phone-only edit");
+    expect(b.network.downloads).toHaveLength(downloads);
+    faultyDisk.mockRestore();
+    b.errors.length = 0;
+    await b.engine.syncNow();
+    await expect.poll(() => b.vault.readText("paper.pdf")).toBe("desktop edit");
+    const copies = (await b.vault.listFiles()).filter((file) => file.path.includes(".sync-conflict-"));
+    expect(await Promise.all(copies.map((file) => b.vault.readText(file.path)))).toEqual(["phone-only edit"]);
+  });
+
+  it("syncs the replacement at a reused path while its original file is excluded", async () => {
+    await seed("a.pdf", "original");
+    await b.rename("a.pdf", "Archive/a.pdf");
+    await b.write("a.pdf", "replacement");
+    b.updateFileRules({ excludedFolders: ["Archive"] });
+    await syncInOrder(b, a);
+    expect(await a.vault.readText("a.pdf")).toBe("replacement");
+    expect(await a.vault.exists("Archive/a.pdf")).toBe(false);
+    expect(await b.vault.readText("Archive/a.pdf")).toBe("original");
+
+    b.updateFileRules({ excludedFolders: [] });
+    await settle(b, a);
+    expect(await a.vault.readText("Archive/a.pdf")).toBe("original");
+    expect(await a.vault.readText("a.pdf")).toBe("replacement");
+    expect(b.conflicts).toEqual([]);
+  });
+
+  it("preserves Markdown bytes and the BOM through download, scan and text merge", async () => {
+    const encode = (text: string) => new TextEncoder().encode(text);
+    await seed("note.md", encode("\uFEFFone\ntwo\nthree\n"));
+    expect((await b.engine.reconcileOnce()).filesQueuedForUpsert).toBe(0);
+    await a.write("note.md", encode("\uFEFFONE\ntwo\nthree\n"));
+    // The local edit reaches disk before the receiving device delivers its event.
+    await b.vault.writeBinary("note.md", encode("\uFEFFone\ntwo\nTHREE\n"));
+    await syncInOrder(a, b);
+    const expected = encode("\uFEFFONE\ntwo\nTHREE\n");
+    expect(await a.vault.readBytes("note.md")).toEqual(expected);
+    expect(await b.vault.readBytes("note.md")).toEqual(expected);
+    expect((await b.engine.reconcileOnce()).filesQueuedForUpsert).toBe(0);
+    expect([...a.conflicts, ...b.conflicts]).toEqual([]);
+  });
+
   it("catches up after offline edits", async () => {
     await seed();
     await a.write("note.md", "offline content\n");
@@ -104,6 +191,38 @@ for (const runtime of runtimes) describe(`encrypted sync (${runtime})`, () => {
     await syncInOrder(a, b);
     expect(await b.snapshot()).toEqual(await a.snapshot());
     await stable();
+  });
+
+  it("recovers an interrupted download before a scan can upload the truncated note", async () => {
+    const path = "note.md";
+    const original = "Title\n\nKeep this paragraph.\n";
+    const complete = original + "Remote addition.\n";
+    await seed(path, original);
+    await a.write(path, complete);
+    await a.connect();
+    await settle(a);
+
+    const uploads = b.network.uploads.length;
+    const interrupted = vi.spyOn(b.vault, "writeText").mockImplementationOnce(async (name) => {
+      await b.vault.writeBinary(name, new TextEncoder().encode("Title\n"));
+      throw new Error("interrupted note write");
+    });
+    try {
+      await b.connect();
+      await expect.poll(() => b.errors.some((error) => String(error).includes("interrupted note write"))).toBe(true);
+      await b.disconnect();
+    } finally {
+      interrupted.mockRestore();
+    }
+
+    b.errors.length = 0;
+    await b.engine.reconcileOnce();
+    await b.connect();
+    await settle(b, a);
+    expect(await b.vault.readText(path)).toBe(complete);
+    expect(await a.vault.readText(path)).toBe(complete);
+    expect(b.network.uploads).toHaveLength(uploads);
+    expect(await b.store.getCursor()).toBe(await a.store.getCursor());
   });
 
   for (const reversed of [false, true]) {

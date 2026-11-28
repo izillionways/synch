@@ -1,6 +1,7 @@
 import { extractErrorMessage, type HttpResponseLike } from "../../http/request";
 import { toArrayBuffer } from "@synch/vault-crypto";
-import { TransferScheduler } from "./transfer-scheduler";
+import type { FileTransferLog } from "../diagnostics/file-transfer";
+import { TransferScheduler, type TransferDirection, type TransferResult } from "./transfer-scheduler";
 import type { SyncAuthorizedRequestClient } from "./request-client";
 
 export class SyncBlobClient {
@@ -13,9 +14,12 @@ export class SyncBlobClient {
     vaultId: string,
     blobId: string,
     bytes: Uint8Array,
+    transfer?: FileTransferLog,
+    beforeRequest?: () => void,
   ): Promise<void> {
-    return await this.transfers.run("upload", async () => {
+    return await this.schedule("upload", transfer, async () => {
       const { response } = await this.requestClient.request({
+        beforeRequest,
         path: () =>
           `/v1/vaults/${encodeURIComponent(vaultId)}/blobs/${encodeURIComponent(blobId)}`,
         method: "PUT",
@@ -29,15 +33,29 @@ export class SyncBlobClient {
     });
   }
 
-  async downloadBlob(vaultId: string, blobId: string): Promise<Uint8Array> {
-    return await this.transfers.run("download", async () => {
+  async downloadBlob(
+    vaultId: string,
+    blobId: string,
+    transfer?: FileTransferLog,
+    beforeRequest?: () => void,
+  ): Promise<Uint8Array> {
+    return await this.schedule("download", transfer, async () => {
       const { response } = await this.requestClient.request({
+        beforeRequest,
         path: () =>
           `/v1/vaults/${encodeURIComponent(vaultId)}/blobs/${encodeURIComponent(blobId)}`,
       });
       const bytes = this.readDownloadResponse(response);
       return { value: bytes, bytes: bytes.byteLength };
     });
+  }
+
+  private schedule<T>(
+    direction: TransferDirection,
+    transfer: FileTransferLog | undefined,
+    work: () => Promise<TransferResult<T>>,
+  ): Promise<T> {
+    return this.transfers.run(direction, () => transfer ? transfer.run(direction, work) : work());
   }
 
   private readDownloadResponse(response: HttpResponseLike): Uint8Array {
@@ -50,8 +68,9 @@ export class SyncBlobClient {
       );
     }
 
-    if (response.arrayBuffer instanceof ArrayBuffer) {
-      return new Uint8Array(response.arrayBuffer);
+    const buffer = response.arrayBuffer;
+    if (buffer instanceof ArrayBuffer) {
+      return new Uint8Array(buffer);
     }
 
     throw new Error("blob download response did not include an ArrayBuffer body");

@@ -124,6 +124,7 @@ export function createSettingsTab(
       completedEntries: 0,
       totalEntries: 0,
     }),
+    getSyncLogCount: () => 0,
     getSyncLogs: () => ({
       count: 0,
       text: "Synch sync diagnostics",
@@ -153,7 +154,7 @@ export function createSettingsTab(
     ensureSubscriptionStatusCheck: vi.fn(async () => {}),
     retrySubscriptionStatusCheck: vi.fn(async () => {}),
     openBillingManagementPage: vi.fn(() => {}),
-    openPricingPage: vi.fn(() => {}),
+    openUpgradePage: vi.fn(() => {}),
     getStorageStatus: () => null,
     getStorageDisplayState: () =>
       resolveStorageDisplayState(

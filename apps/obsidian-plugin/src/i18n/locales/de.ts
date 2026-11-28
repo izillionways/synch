@@ -125,15 +125,16 @@ export const de = {
     "diagnostics.desc": ({ count }: { count: number }) =>
       count > 0
         ? `${count === 1 ? "Ein aktueller Diagnoseeintrag ist" : `${count} aktuelle Diagnoseeinträge sind`} verfügbar.`
-        : "In dieser Sitzung wurden keine Diagnoselogs aufgezeichnet.",
+        : "Es wurden keine Diagnoselogs aufgezeichnet.",
     "diagnostics.open": "Logs anzeigen und kopieren",
     "diagnostics.title": "Sync-Diagnose",
     "diagnostics.copy": "Logs kopieren",
     "diagnostics.copied": "Sync-Logs in die Zwischenablage kopiert.",
     "diagnostics.copyFailed": "Sync-Logs konnten nicht kopiert werden. Markieren Sie den Text und kopieren Sie ihn manuell.",
     "diagnostics.clear": "Logs leeren",
+    "diagnostics.clearFailed": "Gespeicherte Sync-Protokolle konnten nicht gelöscht werden.",
     "diagnostics.cleared": "Sync-Logs geleert.",
-    "diagnostics.empty": "In dieser Sitzung wurden keine Sync-Diagnosen aufgezeichnet.",
+    "diagnostics.empty": "Es wurden keine Sync-Diagnosen aufgezeichnet.",
     "excluded.availableEmpty": "Derzeit können keine Ordner ausgeschlossen werden.",
     "excluded.count": ({ count }: { count: number }) => `${count} Ordner auf diesem Gerät ausgeschlossen.`,
     "excluded.folderDesc": "Auf diesem Gerät von der Synchronisierung ausgeschlossen.",
@@ -145,7 +146,7 @@ export const de = {
     "excluded.selectHint": "Wählen Sie Ordner, die von diesem Gerät nie synchronisiert werden sollen.",
     "fileSync.audioDesc": "Audioanhänge auf diesem Gerät synchronisieren.",
     "fileSync.header": "Dateisynchronisierung",
-    "fileSync.hint": "Regeln zur Dateisynchronisierung gelten nur für dieses Gerät. Bereits auf den Server hochgeladene Dateien werden nicht automatisch entfernt, wenn Sie sie hier ausschließen.",
+    "fileSync.hint": "Wählen Sie aus, welche Dateien dieses Gerät hoch- und herunterlädt. Beim Ausschließen einer Datei bleiben vorhandene Kopien auf diesem Gerät und auf dem Server erhalten.",
     "fileSync.imagesDesc": "Bildanhänge auf diesem Gerät synchronisieren.",
     "fileSync.other": "Andere Dateitypen",
     "fileSync.otherDesc": "Weitere Nicht-Markdown-Dateitypen auf diesem Gerät synchronisieren.",

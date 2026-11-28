@@ -4,7 +4,6 @@ Synch is an end-to-end encrypted Obsidian Sync alternative. The repository is a 
 
 - `apps/api`: Cloudflare Workers API, Hono, Drizzle, Better Auth.
 - `apps/obsidian-plugin`: Obsidian plugin client.
-- `apps/www`: Astro website.
 - `packages/*`: shared workspace packages.
 
 Prioritize preserving end-to-end encryption guarantees, vault safety, and compatibility with Obsidian plugin behavior.
@@ -18,7 +17,7 @@ Favor long-term maintainability over quick patches. Do not paper over symptoms w
 - Keep changes scoped, but make the scope large enough to avoid duplicating logic, bypassing invariants, or adding special cases that future work will have to unwind.
 - When a short-term workaround is unavoidable, document the reason, the tradeoff, and the follow-up needed to remove it.
 
-- When a code change is likely to meaningfully affect sync speed, follow [the benchmark README](benchmarks/sync/README.md) to run a before/after benchmark comparison.
+- Run sync benchmarks only when a code change is likely to have a meaningful impact on sync performance. Follow [the benchmark README](benchmarks/sync/README.md) to compare results before and after the change.
 
 ## Package Manager
 
@@ -43,6 +42,4 @@ pnpm -C apps/obsidian-plugin build
 
 pnpm -C packages/sync-client test --run
 pnpm -C packages/vault-crypto test --run
-
-pnpm -C apps/www build
 ```

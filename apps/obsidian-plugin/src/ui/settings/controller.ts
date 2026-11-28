@@ -34,14 +34,15 @@ export interface SynchSettingsController {
   ensureSubscriptionStatusCheck(): Promise<void>;
   retrySubscriptionStatusCheck(): Promise<void>;
   openBillingManagementPage(): void;
-  openPricingPage(): void;
+  openUpgradePage(): void;
   getAuthReadiness(): AuthReadiness;
   getAuthStatusLabel(): string;
   getSyncState(): SynchSyncState;
   getSyncPercent(): number;
   getSyncProgress(): UserVisibleSyncProgress;
+  getSyncLogCount(): number;
   getSyncLogs(): SynchSyncLogs;
-  clearSyncLogs(): void;
+  clearSyncLogs(): void | Promise<void>;
   subscribeSyncLogs(listener: () => void): () => void;
   listBlockedSyncFiles(): Promise<SynchBlockedSyncFile[]>;
   isSyncEnabled(): boolean;

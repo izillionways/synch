@@ -1,3 +1,5 @@
+import { FileTransferLog } from "../diagnostics/file-transfer";
+import { InMemorySyncDiagnostics } from "../diagnostics/in-memory";
 import { isSyncPausedError } from "./sync-pause";
 import { describe, expect, it, vi } from "vitest";
 
@@ -31,11 +33,17 @@ describe("SyncBlobClient", () => {
         },
       }));
       const bytes = new Uint8Array([1]);
-      const jobs = Array.from({ length: 9 }, (_, i) => String(i)).map(id => direction === "upload"
-        ? client.uploadBlob("v", id, bytes)
-        : client.downloadBlob("v", id));
+      const logs = new InMemorySyncDiagnostics("test");
+      const jobs = Array.from({ length: 9 }, (_, i) => {
+        const id = String(i);
+        const transfer = new FileTransferLog(logs, direction, id, 1);
+        return direction === "upload"
+          ? client.uploadBlob("v", id, bytes, transfer)
+          : client.downloadBlob("v", id, transfer);
+      });
       const results = Promise.allSettled(jobs);
       await vi.waitFor(() => expect(pending).toHaveLength(8));
+      expect(logs.getSnapshot().text).not.toContain('path="8"');
       pending[0]!({ status: 503, json: { message: "busy" } });
       await expect(jobs[0]).rejects.toMatchObject({ status: 503, message: "busy" });
       for (const id of [1, 2, 3]) pending[id]!({ status: 200, arrayBuffer: bytes.buffer });
@@ -44,10 +52,31 @@ describe("SyncBlobClient", () => {
       expect(pending).toHaveLength(8);
       pending[4]!({ status: 200, arrayBuffer: bytes.buffer });
       await vi.waitFor(() => expect(pending).toHaveLength(9));
+      expect(logs.getSnapshot().text).toContain('status="started" path="8"');
       for (const id of [5, 6, 7, 8]) pending[id]!({ status: 200, arrayBuffer: bytes.buffer });
       expect((await results).map(result => result.status)).toEqual(["rejected", ...Array(8).fill("fulfilled")]);
     },
   );
+
+  it.each(["upload", "download"] as const)("checks selection on queued %s requests and authorization retries", async direction => {
+    const pending: Array<(response: HttpResponseLike) => void> = [];
+    const client = new SyncBlobClient(new SyncAuthorizedRequestClient({
+      getApiBaseUrl: () => "https://sync.example",
+      getSyncToken: async () => ({ token: "token", expiresAt: 1000, vaultId: "v", localVaultId: "l" }),
+      invalidateSyncToken: () => {},
+      httpClient: { request: async () => new Promise<HttpResponseLike>((resolve) => pending.push(resolve)) },
+    }));
+    let included = true;
+    const checkSelection = () => { if (!included) throw new Error("rules changed"); };
+    const results = Promise.allSettled(Array.from({ length: 10 }, (_, i) => direction === "upload"
+      ? client.uploadBlob("v", String(i), new Uint8Array([1]), undefined, checkSelection)
+      : client.downloadBlob("v", String(i), undefined, checkSelection)));
+    await vi.waitFor(() => expect(pending).toHaveLength(8));
+    included = false;
+    pending.forEach((finish, i) => finish(i === 0 ? { status: 401 } : { status: 200, arrayBuffer: new ArrayBuffer(1) }));
+    expect((await results).filter((job) => job.status === "rejected")).toHaveLength(3);
+    expect(pending).toHaveLength(8);
+  });
 
   it.each(["upload", "download"] as const)(
     "refreshes authorization for a %s without changing the blob request",
@@ -96,6 +125,23 @@ describe("SyncBlobClient", () => {
     },
   );
 
+  it("reads the download buffer once and reuses it for the returned bytes", async () => {
+    const buffer = new Uint8Array([1, 2, 3]).buffer;
+    let reads = 0;
+    const client = createBlobClient([], {
+      status: 200,
+      get arrayBuffer() {
+        reads++;
+        return buffer;
+      },
+    });
+
+    const bytes = await client.downloadBlob("vault-1", "blob-1");
+
+    expect(reads).toBe(1);
+    expect(bytes.buffer).toBe(buffer);
+  });
+
   it("passes a full-buffer payload without making an upload copy", async () => {
     const requests: HttpRequestInput[] = [];
     const client = createBlobClient(requests);
@@ -130,7 +176,7 @@ describe("SyncBlobClient", () => {
   });
 });
 
-function createBlobClient(requests: HttpRequestInput[]): SyncBlobClient {
+function createBlobClient(requests: HttpRequestInput[], response: HttpResponseLike = { status: 201 }): SyncBlobClient {
   const requestClient = new SyncAuthorizedRequestClient({
     getApiBaseUrl: () => "http://127.0.0.1:8787",
     getSyncToken: async () => ({
@@ -143,7 +189,7 @@ function createBlobClient(requests: HttpRequestInput[]): SyncBlobClient {
     httpClient: {
       async request(input): Promise<HttpResponseLike> {
         requests.push(input);
-        return { status: 201 };
+        return response;
       },
     },
   });

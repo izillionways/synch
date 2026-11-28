@@ -1,3 +1,4 @@
+import { captureDeviceFileRulesVersion, DeviceFileRulesChangedError } from "../engine/device-file-rules-version";
 import type { SyncConflictPolicy } from "../core/conflict-policy";
 import {
   isOffline as detectOffline,
@@ -19,6 +20,7 @@ import type { PresenceSelection } from "../core/presence";
 import type { VaultConfigSyncRules } from "../core/vault-config-rules";
 import {
   decideVaultPathSync,
+  isExcludedByDeviceFileRules,
   shouldApplyRemoteVaultPath,
   shouldUseLatestRemoteVaultConfig,
   type VaultPathPolicyRules,
@@ -124,6 +126,8 @@ export interface SyncEngineDeps {
 }
 
 export class SyncEngine {
+  private fileRulesVersion = 0;
+  private scannedFileRulesVersion = 0;
   private syncStore: SyncStore | null = null;
   private localMutationQueue: Promise<void> = Promise.resolve();
   private localMutationWorkCount = 0;
@@ -157,7 +161,10 @@ export class SyncEngine {
     this.contentRuntime = deps.contentRuntime ?? new SyncContentRuntime({ maxBytesInFlight: deps.maxBytesInFlight });
     this.vaultAdapter = deps.vaultAdapter;
     this.vaultConfigSource = deps.vaultConfigSource;
+    const isDeviceFileExcluded = (path: string) => !!this.syncStore?.deferredFiles &&
+      isExcludedByDeviceFileRules(path, this.vaultPathPolicyRules());
     this.syncEventRecorder = new SyncEventRecorder({
+      areSameFilePaths: this.vaultAdapter.areSameFilePaths?.bind(this.vaultAdapter),
       requireLocalStateForDelete: !!this.vaultAdapter.isExcludedPath,
       getSyncStore: () => this.syncStore,
       getRemoteVaultKey: () => this.deps.getRemoteVaultKey(),
@@ -173,6 +180,9 @@ export class SyncEngine {
     });
     this.syncBlobClient = new SyncBlobClient(this.syncRequestClient, this.transferScheduler);
     this.syncPushService = new SyncPushService({
+      isDeviceFileExcluded,
+      getDeviceFileRulesVersion: () => this.fileRulesVersion,
+      diagnostics: this.deps.diagnostics,
       getSyncToken: async () => await this.deps.getSyncToken(),
       getSyncStore: () => this.syncStore,
       getRemoteVaultKey: () => this.deps.getRemoteVaultKey(),
@@ -207,11 +217,13 @@ export class SyncEngine {
       },
     });
     this.syncLocalReconcileService = new SyncLocalReconcileService({
+      isDeviceFileExcluded,
       getSyncStore: () => this.syncStore,
       getRemoteVaultKey: () => this.deps.getRemoteVaultKey(),
       shouldSyncPath: (path) =>
         this.decideVaultPathSync(path).kind === "sync",
       scanner: {
+        areSameFilePaths: this.vaultAdapter.areSameFilePaths?.bind(this.vaultAdapter),
         isExcludedPath: this.vaultAdapter.isExcludedPath?.bind(this.vaultAdapter),
         listFiles: async () => {
           const byPath = new Map<string, SyncVaultFile>();
@@ -227,6 +239,8 @@ export class SyncEngine {
       contentRuntime: this.contentRuntime,
     });
     this.syncAutoLoop = new SyncAutoLoop({
+      isDeferredEntry: async (id) => !!await this.syncStore?.deferredFiles?.get(id),
+      hasNewlyIncludedFiles: () => this.syncPullService.hasNewlyIncludedFiles(),
       getApiBaseUrl: () => this.deps.getApiBaseUrl(),
       getSyncToken: async () => await this.deps.getSyncToken(),
       getSyncStore: () => this.syncStore,
@@ -238,6 +252,9 @@ export class SyncEngine {
       }),
       pushPendingMutations: async (session, shouldYield, options) =>
         await this.withSyncActivity("push", async (report) => {
+          await this.ensureFileRulesScanned();
+          this.assertFileRulesScanned();
+          await this.syncPullService.recoverPendingWrites();
           return await this.syncPushService.pushPendingMutations(session, report, shouldYield, options);
         }),
       unblockFileSizeBlockedMutations: async (session) =>
@@ -250,12 +267,14 @@ export class SyncEngine {
           }
           return unblocked;
         }),
-      pullOnce: async (session) =>
+      pullOnce: async (session, mode) =>
         await this.withSyncActivity("pull", async (report) => {
-          return await this.syncPullService.pullOnce(session, report);
+          if (mode !== "read-only") await this.ensureFileRulesScanned();
+          return await this.syncPullService.pullOnce(session, report, mode);
         }),
       recoverEntryStates: async (session, entryIds) =>
         await this.withSyncActivity("pull", async (report) => {
+          await this.ensureFileRulesScanned();
           await this.syncPullService.recoverEntryStates(session, entryIds, report);
         }),
       shouldDeferSyncWork: () => this.deps.shouldDeferSyncWork(),
@@ -330,6 +349,11 @@ export class SyncEngine {
       },
     });
     this.syncPullService = new SyncPullService({
+      onLocalMutationQueued: () => this.notifyLocalChange(),
+      getDeviceFileRulesVersion: () => this.fileRulesVersion || undefined,
+      assertFileRulesScanned: () => this.assertFileRulesScanned(),
+      isDeviceFileExcluded,
+      diagnostics: this.deps.diagnostics,
       getConflictPolicy: this.deps.getConflictPolicy,
       onRemoteStatesChange: () => this.deps.onBlockedSyncFilesChange?.(),
       getSyncToken: async () => await this.deps.getSyncToken(),
@@ -374,9 +398,13 @@ export class SyncEngine {
       blobClient: this.syncBlobClient,
       contentRuntime: this.contentRuntime,
       withRealtimeSession: async (work) => await this.withRealtimeSession(work),
-      runLocalMutationWork: async (work) => await this.runLocalMutationWork(work),
+      runLocalMutationWork: async (work) => {
+        await this.ensureFileRulesScanned();
+        return await this.runLocalMutationWork(work);
+      },
       pullOnce: async (session) => {
         await this.withSyncActivity("pull", async (report) => {
+          this.assertFileRulesScanned();
           await this.syncPullService.pullOnce(session, report);
         });
       },
@@ -474,7 +502,10 @@ export class SyncEngine {
     this.deps.changeSource.start({
       eventRecorder: this.syncEventRecorder,
       notifyLocalChange: () => this.notifyLocalChange(),
-      runLocalMutationWork: async (work) => await this.runLocalMutationWork(work),
+      // Record the destination while the old path still identifies the entry.
+      // Recovery can then rebase the rename onto the installed remote revision.
+      runLocalMutationWork: (work, operation) =>
+        this.runLocalMutationWork(work, operation === "rename" ? "after" : "before"),
       hasActiveRemoteVaultSession: () => this.deps.hasActiveRemoteVaultSession(),
       onError: (error) => {
         void this.deps.onSyncError(error, "sync_event_handling");
@@ -543,10 +574,29 @@ export class SyncEngine {
     this.deps.onReconcileStatusChange?.(true);
     try {
       return await this.runLocalMutationWork(async () => {
-        return await this.syncLocalReconcileService.reconcileOnce();
+        const rules = captureDeviceFileRulesVersion(() => this.fileRulesVersion);
+        const result = await this.syncLocalReconcileService.reconcileOnce(rules.assertCurrent);
+        this.scannedFileRulesVersion = rules.version;
+        return result;
       });
     } finally {
       this.deps.onReconcileStatusChange?.(false);
+    }
+  }
+
+  invalidateDeviceFileRules(): void {
+    this.fileRulesVersion++;
+  }
+
+  private async ensureFileRulesScanned(): Promise<void> {
+    if (this.scannedFileRulesVersion === this.fileRulesVersion) return;
+    await this.reconcileOnce();
+    this.assertFileRulesScanned();
+  }
+
+  private assertFileRulesScanned(): void {
+    if (this.scannedFileRulesVersion !== this.fileRulesVersion) {
+      throw new DeviceFileRulesChangedError();
     }
   }
 
@@ -724,12 +774,14 @@ export class SyncEngine {
     return await this.syncAutoLoop.withRealtimeSession(work);
   }
 
-  private runLocalMutationWork<T>(work: () => Promise<T>): Promise<T> {
+  private runLocalMutationWork<T>(work: () => Promise<T>, recover: "before" | "after" = "before"): Promise<T> {
     this.localMutationWorkCount += 1;
-    const run = this.localMutationQueue.then(
-      () => this.withSyncActivity("local", work),
-      () => this.withSyncActivity("local", work),
-    );
+    const run = this.localMutationQueue.then(async () => {
+      if (recover === "before") await this.syncPullService.recoverPendingWrites();
+      const result = await this.withSyncActivity("local", work);
+      if (recover === "after") await this.syncPullService.recoverPendingWrites();
+      return result;
+    });
     this.localMutationQueue = run.then(
       () => {
         this.localMutationWorkCount -= 1;

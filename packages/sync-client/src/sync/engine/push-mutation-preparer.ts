@@ -1,3 +1,5 @@
+import { metadataContextFromPendingMutation } from "../core/mutation-metadata";
+import { FileTransferLog } from "../diagnostics/file-transfer";
 import { SyncStateChangedError, syncStateCoordinator, withSyncState, type SyncStateSnapshot } from "./sync-state-coordinator";
 import type { SyncedEntryMetadata } from "../core/content";
 import {
@@ -21,7 +23,6 @@ import type {
   PushMutationStore,
 } from "./push-mutation-types";
 import {
-  metadataContextFromMutation,
   toCommitPayload,
 } from "./push-mutation-shared";
 import { isAutoMergeTextPath } from "./text-merge-policy";
@@ -47,10 +48,15 @@ export class PushMutationPreparer {
     const syncCrypto = this.getSyncCryptoContext();
     const metadata = await syncCrypto.decryptMetadata(
       mutation.encryptedMetadata,
-      metadataContextFromMutation(mutation),
+      metadataContextFromPendingMutation(mutation),
     );
 
     onMetadataReady?.(metadata);
+
+    if (this.deps.isDeviceMutationExcluded?.(metadata.path)) {
+      // Reconciliation owns the local baseline and can see replacement files.
+      return { kind: "deferred" };
+    }
 
     if (this.deps.fileReader.isExcludedPath) {
       const disposition = await withSyncState(store, {
@@ -70,14 +76,15 @@ export class PushMutationPreparer {
         }
         return "allowed";
       });
-      if (disposition === "stale") return null;
+      if (disposition === "stale") return { kind: "retry" };
       if (disposition === "excluded") {
-        return { skipped: true, reason: "excluded_path" };
+        return { kind: "deferred" };
       }
     }
 
     if (mutation.op === "delete") {
       return {
+        kind: "ready",
         commitPayload: toCommitPayload(mutation),
         metadata,
         localHash: null,
@@ -87,7 +94,7 @@ export class PushMutationPreparer {
 
     if (!isPortableVaultPath(metadata.path)) {
       await this.blockIncompatiblePathUpsert(store, mutation);
-      return { skipped: true, reason: "incompatible_path" };
+      return { kind: "blocked", reason: "incompatible_path" };
     }
 
     if (!mutation.blobId) {
@@ -101,17 +108,25 @@ export class PushMutationPreparer {
     }
 
     const fileSize = await this.getFileSize(store, mutation, metadata.path);
-    const reservation = await this.contentRuntime.reserve(fileSize);
+    const reservation = await this.contentRuntime.reserve(fileSize ?? 0);
     let retained = false;
     const snapshot = syncStateCoordinator(store).watch();
     try {
-      const hashed = await this.contentRuntime.hashAndReturnBytes(
-        await this.deps.fileReader.readBytes(metadata.path),
+      const transfer = new FileTransferLog(this.deps.diagnostics, "upload", metadata.path, fileSize);
+      const input = await transfer.run("read", async () => {
+        const bytes = await this.deps.fileReader.readBytes(metadata.path);
+        transfer.observeFileSize(bytes.byteLength);
+        return bytes;
+      });
+      const hashed = await transfer.run(
+        "verify",
+        () => this.contentRuntime.hashAndReturnBytes(input),
+        (result) => result.hash === mutation.hash,
       );
       const { bytes, hash: actualHash } = hashed;
       if (actualHash !== mutation.hash) {
         await this.requeueChangedUpsert(store, mutation, metadata.path, actualHash, snapshot);
-        return null;
+        return { kind: "retry" };
       }
       const blobId = mutation.blobId;
       const encryptedSizeBytes = encryptedSyncBlobSize(bytes.byteLength);
@@ -122,7 +137,7 @@ export class PushMutationPreparer {
           encryptedSizeBytes,
           maxFileSizeBytes,
         );
-        return { skipped: true, reason: "file_too_large" };
+        return { kind: "blocked", reason: "file_too_large" };
       }
 
       const staged = this.deps.remotelyStagedBlobIds.has(blobId);
@@ -133,21 +148,16 @@ export class PushMutationPreparer {
       const encryptedBytes = staged && !retainEncryptedBytes
         ? null
         : (staged ? this.deps.blobRetryCache?.get(mutation, token.vaultId) : null)
-          ?? await syncCrypto.encryptBlob(bytes, { blobId });
+          ?? await transfer.run("encrypt", () => syncCrypto.encryptBlob(bytes, { blobId }));
 
       if (!staged && encryptedBytes) {
         try {
-          await this.blobClient.uploadBlob(
-            token.vaultId,
-            blobId,
-            encryptedBytes,
-          );
+          const beforeRequest = () => this.deps.assertUploadAllowed?.(metadata.path);
+          beforeRequest();
+          await this.blobClient.uploadBlob(token.vaultId, blobId, encryptedBytes, transfer, beforeRequest);
         } catch (error) {
           if (isQuotaExceededUploadError(error)) {
-            return {
-              skipped: true,
-              reason: "storage_quota_exceeded",
-            };
+            return { kind: "stopAfterBatch", reason: "storage_quota_exceeded" };
           }
           if (isFileTooLargeUploadError(error)) {
             await this.blockOversizedUpsert(
@@ -156,10 +166,7 @@ export class PushMutationPreparer {
               encryptedBytes.byteLength,
               maxFileSizeBytes > 0 ? maxFileSizeBytes : null,
             );
-            return {
-              skipped: true,
-              reason: "file_too_large",
-            };
+            return { kind: "blocked", reason: "file_too_large" };
           }
 
           throw error;
@@ -173,6 +180,8 @@ export class PushMutationPreparer {
 
       retained = true;
       return {
+        kind: "ready",
+        transfer,
         release: () => reservation.release(),
         commitPayload: toCommitPayload(mutation),
         metadata,
@@ -183,7 +192,7 @@ export class PushMutationPreparer {
         encryptedBytes: retainEncryptedBytes ? encryptedBytes : null,
       };
     } catch (error) {
-      if (error instanceof SyncStateChangedError) return null;
+      if (error instanceof SyncStateChangedError) return { kind: "retry" };
       throw error;
     } finally {
       snapshot.dispose();
@@ -195,12 +204,12 @@ export class PushMutationPreparer {
     store: PushMutationStore,
     mutation: PendingMutationRow,
     path: string,
-  ): Promise<number> {
+  ): Promise<number | null> {
     if (this.deps.fileReader.getFileSize) {
       return await this.deps.fileReader.getFileSize(path);
     }
 
-    return (await store.getEntryById(mutation.entryId))?.localSize ?? 0;
+    return (await store.getEntryById(mutation.entryId))?.localSize ?? null;
   }
 
   private getSyncCryptoContext(): SyncCryptoContext {
@@ -277,7 +286,8 @@ export class PushMutationPreparer {
 
       await store.applyLocalState({
         entryId: queued.entryId,
-        path,
+        path: local?.path && local.path !== path && await this.deps.fileReader.areSameFilePaths?.(local.path, path)
+          ? local.path : path,
         blobId: queued.blobId,
         hash,
         deleted: false,

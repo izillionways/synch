@@ -1,5 +1,8 @@
+import Dexie from "dexie/dist/dexie.mjs";
+import { getOrCreateLocalVaultId } from "./dexie-store/local-vault";
 import { decryptSyncMetadata, encryptSyncMetadata } from "@synch/sync-client/core";
-import type { PendingMutationRow } from "@synch/sync-client/store";
+import type { PendingMutationRow, TextMergeIntent } from "@synch/sync-client/store";
+import { createEmptyEntryRecord } from "@synch/sync-client/store/entry-record";
 import { SyncDexieDatabase, syncStoreDbName, METADATA_ID } from "./dexie-store/database";
 import { describe, expect, it } from "vitest";
 
@@ -12,6 +15,152 @@ import {
 } from "./dexie-store";
 
 describe("DexieSyncStore", () => {
+  it("preserves both sides of concurrent local and remote writes", async () => {
+    const store = await createDexieSyncStore(createPlugin());
+    const entry = { entryId: "note", path: "note.md", deleted: false, updatedAt: 1 };
+    const local = { ...entry, hash: "local", blobId: "local", localMtime: 2, localSize: 5 };
+    const remote = { ...entry, hash: "remote", blobId: "remote", revision: 1 };
+    try {
+      await Promise.all([store.applyLocalState(local), store.applyRemoteState(remote)]);
+      expect(await store.getEntryStateById(entry.entryId)).toMatchObject({ local, remote });
+      expect(await store.countSyncProgress()).toEqual({ completedEntries: 1, totalEntries: 1 });
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("keeps a replacement mutation when an earlier mutation is cleared concurrently", async () => {
+    const store = await createDexieSyncStore(createPlugin());
+    const previous: PendingMutationRow = {
+      entryId: "note", mutationId: "previous", op: "delete", baseRevision: 1,
+      hash: null, blobId: null, encryptedMetadata: "ciphertext", createdAt: 1,
+    };
+    try {
+      await store.markEntryDirty(previous);
+      await Promise.all([
+        store.markEntryDirty({ ...previous, mutationId: "replacement", createdAt: 2 }),
+        store.clearDirtyEntryByMutationId(previous.mutationId),
+      ]);
+      expect(await store.getDirtyEntryMutation("note")).toMatchObject({ mutationId: "replacement" });
+      expect(await store.countSyncProgress()).toEqual({ completedEntries: 0, totalEntries: 1 });
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("swaps local path owners in one scan while preserving their remote baselines", async () => {
+    const store = await createDexieSyncStore(createPlugin());
+    try {
+      const baseline = { revision: 1, deleted: false, localMtime: null, localSize: null, updatedAt: 1 };
+      const first = { ...baseline, entryId: "a", path: "a.pdf", blobId: "blob-a", hash: "hash-a" };
+      const second = { ...baseline, entryId: "b", path: "b.pdf", blobId: "blob-b", hash: "hash-b" };
+      await store.upsertEntry(first);
+      await store.upsertEntry(second);
+      const counts = await store.countSyncProgress();
+      await store.applyReconcileEntryUpdates([
+        { entryId: first.entryId, local: { ...first, path: second.path } },
+        { entryId: second.entryId, local: { ...second, path: first.path } },
+      ]);
+      expect((await store.getLocalStateByPath(first.path))?.entryId).toBe(second.entryId);
+      expect((await store.getRemoteStateByPath(first.path))?.entryId).toBe(first.entryId);
+      expect((await store.getLocalStateByPath(second.path))?.entryId).toBe(first.entryId);
+      expect(await store.countSyncProgress()).toEqual(counts);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("releases a deferred move's remote path while preserving an offline local rename", async () => {
+    const store = await createDexieSyncStore(createPlugin());
+    try {
+      const original = {
+        entryId: "original", path: "a.md", revision: 1, blobId: "blob", hash: "hash",
+        deleted: false, updatedAt: 1, localMtime: null, localSize: null,
+      };
+      await store.upsertEntry(original);
+      await store.markEntryDirty({
+        entryId: original.entryId, mutationId: "rename", op: "upsert", baseRevision: 1,
+        baseBlobId: "blob", baseHash: "hash", blobId: "blob", hash: "hash", createdAt: 2,
+        encryptedMetadata: await encryptSyncMetadata(new Uint8Array(32), { path: "b.md", hash: "hash" }, {
+          entryId: original.entryId, revision: 2, op: "upsert", blobId: "blob",
+        }),
+      });
+      await store.applyLocalState({ ...original, path: "b.md" });
+      const before = await store.getEntryStateById(original.entryId);
+      const marker = { entryId: original.entryId, path: "Archive/a.md", revision: 2 };
+      await store.deferredFiles?.put([marker]);
+      await store.upsertEntry({ ...original, entryId: "replacement" });
+      expect(await store.getEntryByPath("a.md")).toMatchObject({ entryId: "replacement" });
+      expect(await store.getEntryByPath("b.md")).toMatchObject({ entryId: "original" });
+      expect(await store.getEntryStateById(original.entryId)).toMatchObject({
+        base: before?.base, local: before?.local, dirty: before?.dirty, remote: { revision: 1 },
+      });
+      expect(await store.deferredFiles?.get(original.entryId)).toEqual(marker);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("preserves the v1 checkpoint and persists deferred files independently of applied revisions", async () => {
+    const plugin = createPlugin();
+    const old = new Dexie(syncStoreDbName(getOrCreateLocalVaultId(plugin)));
+    old.version(1).stores({
+      metadata: "&id", entries: "&entryId,&remotePathKey,&localPathKey,dirty,pendingStatus,pendingMutationId,[dirty+pendingCreatedAt+entryId],[pendingStatus+pendingCreatedAt+entryId]",
+      blobs: "&blobId,hash,role,refEntryId,cachedAt",
+    });
+    await old.table("metadata").put({ id: METADATA_ID, remoteVaultId: "remote", lastPulledCursor: 12 });
+    const blob = { blobId: "base", hash: "hash", encryptedBytes: new Uint8Array([3, 2, 1]), cachedAt: 1 };
+    await old.table("blobs").put({ ...blob, role: "base", refEntryId: "note" });
+    await old.table("entries").put({
+      ...createEmptyEntryRecord("note"), dirty: true, pendingMutationId: "edit", pendingOp: "delete",
+      pendingStatus: "blocked", pendingBlockedReason: "file_too_large", pendingBaseRevision: 1,
+      pendingCreatedAt: 2, pendingEncryptedMetadata: "ciphertext",
+    });
+    old.close();
+
+    const store = await createDexieSyncStore(plugin);
+    expect(await store.getCursor()).toBe(12);
+    expect(await store.getBlob(blob.blobId)).toEqual(blob);
+    expect(await store.listBlockedDirtyEntriesByReason("file_too_large")).toMatchObject([
+      { mutationId: "edit" },
+    ]);
+    await store.unblockDirtyEntriesByReason("file_too_large");
+    expect(await store.listBlockedDirtyEntriesByReason("file_too_large")).toEqual([]);
+    expect(await store.listDirtyEntries()).toMatchObject([{ mutationId: "edit" }]);
+    const file = { entryId: "pdf", path: "report.pdf", revision: 3 };
+    await store.deferredFiles?.put([file]);
+    await store.close();
+    const reopened = await createDexieSyncStore(plugin);
+    expect(await reopened.deferredFiles?.list()).toEqual([file]);
+    expect(await reopened.getRemoteStateById("pdf")).toBeNull();
+    await reopened.deferredFiles?.remove(["pdf"]);
+    expect(await reopened.deferredFiles?.list()).toEqual([]);
+    await reopened.close();
+  });
+
+  it("reopens an interrupted text merge with the same upload identity", async () => {
+    const plugin = createPlugin();
+    let store = await createDexieSyncStore(plugin);
+    const intent: TextMergeIntent = {
+      entryId: "note", path: "note.md", sourceHash: "local-hash", sourceMutationId: "original",
+      installed: true, staged: { sourceBlobId: "backup", sourceCiphertext: "c291cmNl", mergedCiphertext: "bWVyZ2Vk" },
+      remoteUpdatedAt: 3,
+      mutation: {
+        entryId: "note", mutationId: "rebased", op: "upsert", baseRevision: 3,
+        baseBlobId: "remote", baseHash: "remote-hash", blobId: "local", hash: "merged-hash",
+        encryptedMetadata: "encrypted-metadata", createdAt: 4,
+      },
+    };
+    await store.textMerges.put(intent);
+    await store.close();
+    store = await createDexieSyncStore(plugin);
+    expect(await store.textMerges.listEntryIds()).toEqual([intent.entryId]);
+    expect(await store.textMerges.get(intent.entryId)).toEqual(intent);
+    await store.textMerges.remove(intent.entryId);
+    expect(await store.textMerges.listEntryIds()).toEqual([]);
+    await store.close();
+  });
+
   it("creates and persists entry ids by path", async () => {
     const plugin = createPlugin();
 

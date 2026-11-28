@@ -1,5 +1,7 @@
+import { metadataContextFromPendingMutation } from "../core/mutation-metadata";
+import type { DeviceFileSelection } from "./device-file-selection";
 import type { SyncedEntryMetadata } from "../core/content";
-import type { SyncVaultPathExclusions } from "../vault/ports";
+import type { SyncVaultAccess, SyncVaultPathExclusions } from "../vault/ports";
 import {
   type ConflictFileWriter,
   getAvailableConflictCopyPath,
@@ -12,11 +14,11 @@ import type {
 import type {
   SyncEntryStore,
   SyncMutationStore,
+  SyncRemoteEntryStore,
 } from "../store/ports";
 import {
   type AdoptedLocalEntry,
   isDeferredByCursorThreshold,
-  metadataContextFromPendingMutation,
   type PlannedEntryState,
   type PullConflictEvent,
   type PullEntryStateManifestItem,
@@ -30,9 +32,10 @@ type ValidatedManifestItem = PullEntryStateManifestItem & (
 
 interface PullManifestPlannerDeps {
   getRemoteVaultKey: () => Uint8Array;
-  vaultAdapter: ConflictFileWriter & SyncVaultPathExclusions;
+  vaultAdapter: ConflictFileWriter & SyncVaultPathExclusions & Pick<SyncVaultAccess, "areSameFilePaths">;
   onRollbackDetected?: (event: PullRollbackEvent) => void;
   shouldUseLatestRemoteVersion?: (path: string) => boolean;
+  isDeviceFileExcluded?: (path: string) => boolean;
   shouldApplyRemotePath?: (path: string, deleted: boolean) => boolean;
   now?: () => number;
 }
@@ -43,7 +46,11 @@ export class PullManifestPlanner {
   async planManifest(
     store: PullManifestStore,
     manifest: PullEntryStateManifestItem[],
-    options: { deferExternalPathOwners: boolean; appliedEntryIds?: ReadonlySet<string> },
+    options: {
+      deferExternalPathOwners: boolean;
+      appliedEntryIds?: ReadonlySet<string>;
+      selection?: Pick<DeviceFileSelection, "hasMovedFrom">;
+    },
   ): Promise<{
     plans: PlannedEntryState[];
     deferred: PullEntryStateManifestItem[];
@@ -53,7 +60,7 @@ export class PullManifestPlanner {
     const validatedManifest: ValidatedManifestItem[] = [];
     const skipped: PullEntryStateManifestItem[] = [];
     for (const input of manifest) {
-      const item = this.validateManifestItem(input);
+      const item = validateManifestItem(input);
       if (this.deps.shouldApplyRemotePath?.(item.metadata.path, item.state.deleted) !== false &&
           !await this.deps.vaultAdapter.isExcludedPath?.(item.metadata.path)) {
         validatedManifest.push(item);
@@ -75,6 +82,7 @@ export class PullManifestPlanner {
     // Rejected entries retain their local paths. They must not count as moving
     // owners or reserve destinations while planning the accepted entries.
     const latestManagedEntryByPath = this.findLatestManagedEntryByPath(validatedManifest);
+    const existingById = new Map<string, SyncEntryRow | null>();
     const activeManifest: ValidatedManifestItem[] = [];
     const superseded: PullEntryStateManifestItem[] = [];
     for (const item of validatedManifest) {
@@ -101,7 +109,25 @@ export class PullManifestPlanner {
       // Recovery may include an already-applied owner only to choose the latest
       // entry for a path. Replaying it could discard that owner's pending edits.
       // It can still be superseded by a genuinely newer incoming entry above.
-      if (!item.contextOnly) activeManifest.push(item);
+      if (item.contextOnly) continue;
+      const { state, metadata } = item;
+      const existing = await store.getEntryById(state.entryId);
+      // A crash after committing a merge can replay its base revision before
+      // the global cursor advances. The pending upload is already based on it.
+      if (existing?.revision === state.revision) {
+        const pending = await store.getDirtyEntryMutation(state.entryId);
+        if (pending?.baseRevision === state.revision) {
+          const remote = await store.getRemoteStateById(state.entryId);
+          if (remote?.path === metadata.path && remote.hash === metadata.hash &&
+              remote.blobId === state.blobId && remote.deleted === state.deleted) {
+            skipped.push(item);
+            continue;
+          }
+        }
+      }
+
+      existingById.set(state.entryId, existing);
+      activeManifest.push(item);
     }
 
     const deferredEntryIds = new Set<string>();
@@ -131,6 +157,7 @@ export class PullManifestPlanner {
             !adoptedLocalEntry;
           if (
             externalPathOwner &&
+            !await options.selection?.hasMovedFrom(pathOwner.entryId, metadata.path) &&
             !this.deps.shouldUseLatestRemoteVersion?.(metadata.path)
           ) {
             deferredEntryIds.add(state.entryId);
@@ -164,7 +191,7 @@ export class PullManifestPlanner {
         continue;
       }
 
-      let existing = await store.getEntryById(state.entryId);
+      let existing = existingById.get(state.entryId) ?? null;
       // A well-behaved server only ever hands out strictly increasing
       // revisions for a given entry - every legitimate mutation, delete, or
       // restore bumps it. The AEAD binds (entryId, revision, op, blobId), so
@@ -185,7 +212,8 @@ export class PullManifestPlanner {
 
       // A remote rename out of an excluded tree must download into its new
       // location without reading, moving or deleting the excluded source.
-      if (existing?.path && await this.deps.vaultAdapter.isExcludedPath?.(existing.path)) {
+      if (existing?.path && (this.deps.isDeviceFileExcluded?.(existing.path) ||
+          await this.deps.vaultAdapter.isExcludedPath?.(existing.path))) {
         existing = null;
       }
 
@@ -209,8 +237,9 @@ export class PullManifestPlanner {
           pathOwner.entryId !== state.entryId &&
           !deltaEntryIds.has(pathOwner.entryId) &&
           !adoptedLocalEntry;
+        const ownerMovedAway = externalPathOwner && await options.selection?.hasMovedFrom(pathOwner.entryId, metadata.path);
         if (
-          externalPathOwner &&
+          externalPathOwner && !ownerMovedAway &&
           options.deferExternalPathOwners &&
           !this.deps.shouldUseLatestRemoteVersion?.(metadata.path)
         ) {
@@ -218,7 +247,7 @@ export class PullManifestPlanner {
           continue;
         }
         if (duplicateEntryId || externalPathOwner) {
-          if (this.deps.shouldUseLatestRemoteVersion?.(metadata.path)) {
+          if ((!duplicateEntryId && ownerMovedAway) || this.deps.shouldUseLatestRemoteVersion?.(metadata.path)) {
             supersededPathOwner =
               pathOwner && pathOwner.entryId !== state.entryId ? pathOwner : null;
             finalPath = metadata.path;
@@ -258,30 +287,11 @@ export class PullManifestPlanner {
         finalPath,
         hash,
         pathConflict,
-        pendingConflict: null,
         supersededPathOwner,
       });
     }
 
     return { plans, deferred, superseded, skipped };
-  }
-
-  private validateManifestItem(item: PullEntryStateManifestItem): ValidatedManifestItem {
-    const { state, metadata } = item;
-    if (!state.deleted) {
-      if (!state.blobId) {
-        throw new Error(`Entry state ${state.entryId}@${state.revision} is missing a blob.`);
-      }
-      if (!metadata.hash) {
-        throw new Error(`Entry state ${state.entryId}@${state.revision} is missing a hash.`);
-      }
-      return { ...item, kind: "live", metadata: { ...metadata, hash: metadata.hash } };
-    }
-
-    if (metadata.hash !== null) {
-      throw new Error(`Deleted entry state ${state.entryId}@${state.revision} has a hash.`);
-    }
-    return { ...item, kind: "deleted", metadata: { ...metadata, hash: null } };
   }
 
   private findLatestManagedEntryByPath(
@@ -326,21 +336,21 @@ export class PullManifestPlanner {
       existing.deleted ||
       !existing.path ||
       existing.path === finalPath ||
-      pathConflict ||
-      adoptedLocalEntry ||
-      (await store.getDirtyEntryMutation(entryId))
+      pathConflict
     ) {
       return null;
     }
 
-    if (
-      !(await this.deps.vaultAdapter.exists(existing.path)) ||
-      (await this.deps.vaultAdapter.exists(finalPath))
-    ) {
-      return null;
+    const vault = this.deps.vaultAdapter;
+    if (!await vault.exists(existing.path)) return null;
+    if (await vault.exists(finalPath)) {
+      return await vault.areSameFilePaths?.(existing.path, finalPath)
+        ? { kind: "alias", from: existing.path, to: finalPath } : null;
     }
+    if (adoptedLocalEntry || await store.getDirtyEntryMutation(entryId)) return null;
 
     return {
+      kind: "rename",
       from: existing.path,
       to: finalPath,
     };
@@ -419,4 +429,23 @@ export class PullManifestPlanner {
 
 export interface PullManifestStore
   extends Pick<SyncEntryStore, "getEntryById" | "getEntryByPath">,
-    Pick<SyncMutationStore, "getDirtyEntryMutation"> {}
+    Pick<SyncMutationStore, "getDirtyEntryMutation">,
+    Pick<SyncRemoteEntryStore, "getRemoteStateById"> {}
+
+export function validateManifestItem(item: PullEntryStateManifestItem): ValidatedManifestItem {
+  const { state, metadata } = item;
+  if (!state.deleted) {
+    if (!state.blobId) {
+      throw new Error(`Entry state ${state.entryId}@${state.revision} is missing a blob.`);
+    }
+    if (!metadata.hash) {
+      throw new Error(`Entry state ${state.entryId}@${state.revision} is missing a hash.`);
+    }
+    return { ...item, kind: "live", metadata: { ...metadata, hash: metadata.hash } };
+  }
+
+  if (metadata.hash !== null) {
+    throw new Error(`Deleted entry state ${state.entryId}@${state.revision} has a hash.`);
+  }
+  return { ...item, kind: "deleted", metadata: { ...metadata, hash: null } };
+}
