@@ -171,6 +171,12 @@
   width: 1em;
 }
 
+.notice .synch-sync-spinner {
+  color: inherit;
+  margin: 0;
+  margin-inline-end: 0.35rem;
+}
+
 .synch-sync-spinner svg {
   height: 1em;
   width: 1em;
@@ -186,42 +192,9 @@
   }
 }
 
-button.synch-button-loading,
-button.synch-button-loading.mod-cta,
-button.synch-button-loading:hover,
-button.synch-button-loading:disabled {
-  position: relative;
-  color: transparent;
-}
-
-button.synch-button-loading > * {
-  visibility: hidden;
-}
-
-button.synch-button-loading > .synch-button-spinner {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  visibility: visible;
-  color: var(--text-normal);
-  pointer-events: none;
-}
-
-button.mod-cta.synch-button-loading > .synch-button-spinner {
-  color: var(--text-on-accent);
-}
-
-.synch-button-spinner svg {
-  width: 1em;
-  height: 1em;
-  animation: synch-spin 0.9s linear infinite;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .synch-sync-spinner,
-  .synch-button-spinner svg {
+  :is(.synch-connect-modal, .synch-sharing-modal) button.mod-loading::after {
     animation: none;
   }
 }

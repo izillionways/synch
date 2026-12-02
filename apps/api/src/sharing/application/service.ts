@@ -33,6 +33,8 @@ export function createSharingService(
 		requireVault: authorization.requireVault.bind(authorization),
 		requireSharing: authorization.requireSharing.bind(authorization),
 		listOrganizations: organizations.listOrganizations.bind(organizations),
+		listMembers: organizations.listMembers.bind(organizations),
+		listInvitations: organizations.listInvitations.bind(organizations),
 		organization: organizations.organization.bind(organizations),
 		rename: organizations.rename.bind(organizations),
 		changeMember: organizations.changeMember.bind(organizations),
@@ -46,7 +48,6 @@ export function createSharingService(
 		startKeyRequest: keys.startKeyRequest.bind(keys),
 		approveKeyRequest: keys.approveKeyRequest.bind(keys),
 		completeKeyRequest: keys.completeKeyRequest.bind(keys),
-		refresh: refreshes.refresh.bind(refreshes),
 		flushRefreshes: refreshes.flush.bind(refreshes),
 	};
 }

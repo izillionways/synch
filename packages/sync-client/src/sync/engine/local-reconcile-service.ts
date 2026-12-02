@@ -6,9 +6,11 @@ import {
 } from "../core/content-runtime";
 import { createSyncCryptoContext, type SyncCryptoContext } from "../core/crypto";
 import {
-  buildLocalDeleteMutation,
-  buildLocalUpsertMutation,
+  buildLocalMutation,
+  buildLocalFileUpsert,
+  localStateForMatchingHash,
   pathForLocalEdit,
+  planServerBackedDelete,
 } from "../core/mutation-queue";
 import type {
   LocalSyncEntryRow,
@@ -18,7 +20,7 @@ import type {
 } from "../store/store";
 import type { SyncReconcileStore, SyncLocalEntryStore } from "../store/ports";
 import type { SyncVaultFile, SyncVaultScanner } from "../vault/ports";
-import { isAutoMergeTextPath } from "./text-merge-policy";
+import { shouldRequireBaseBlob } from "./text-merge-policy";
 
 const DEFAULT_RECONCILE_HASH_CONCURRENCY = 8;
 
@@ -150,20 +152,9 @@ export class SyncLocalReconcileService {
       restoredDeletedEntry,
       hash,
     } of hashedFiles) {
-      if (
-        existing &&
-        !existingHasPendingDelete &&
-        !existing.deleted &&
-        existing.hash === hash
-      ) {
-        updates.push({
-          entryId: existing.entryId,
-          local: {
-            ...existing,
-            localMtime: file.mtime,
-            localSize: file.size,
-          },
-        });
+      const matched = localStateForMatchingHash(existing, hash, file);
+      if (matched && !existingHasPendingDelete) {
+        updates.push({ entryId: matched.entryId, local: matched });
         continue;
       }
 
@@ -180,7 +171,7 @@ export class SyncLocalReconcileService {
         : visibleRemoteByPath.get(file.path) ?? null;
       const entryId = entry?.entryId ?? remote?.entryId ?? crypto.randomUUID();
 
-      const queued = await buildLocalUpsertMutation({
+      updates.push(await buildLocalFileUpsert({
         metadataCrypto,
         path: await pathForLocalEdit({
           path: file.path, localPath: existing?.path, remotePath: remote?.path, vault: this.deps.scanner,
@@ -191,22 +182,7 @@ export class SyncLocalReconcileService {
         previousLocal: entry,
         hash,
         requireBaseBlob: shouldRequireBaseBlob(file.path, remote),
-      });
-      updates.push({
-        entryId: queued.entryId,
-        dirty: queued.mutation,
-        requireBaseBlob: shouldRequireBaseBlob(file.path, remote),
-        local: {
-          entryId: queued.entryId,
-          path: file.path,
-          blobId: queued.blobId,
-          hash,
-          deleted: false,
-          updatedAt: Date.now(),
-          localMtime: file.mtime,
-          localSize: file.size,
-        },
-      });
+      }, file.path, file));
       filesQueuedForUpsert += 1;
     }
 
@@ -225,7 +201,8 @@ export class SyncLocalReconcileService {
       }
 
       const remote = remoteById.get(entry.entryId) ?? null;
-      if (!remote || remote.revision === 0) {
+      const deletion = planServerBackedDelete(remote, entry.path);
+      if (!deletion) {
         updates.push({
           entryId: entry.entryId,
           clearDirty: true,
@@ -234,26 +211,10 @@ export class SyncLocalReconcileService {
         continue;
       }
 
-      const deletedPath = entry.path;
-      const mutation = await buildLocalDeleteMutation({
-        metadataCrypto,
-        entryId: entry.entryId,
-        base: remote,
-        path: deletedPath,
-      });
       updates.push({
         entryId: entry.entryId,
-        dirty: mutation,
-        local: {
-          entryId: entry.entryId,
-          path: null,
-          blobId: null,
-          hash: null,
-          deleted: true,
-          updatedAt: Date.now(),
-          localMtime: null,
-          localSize: null,
-        },
+        dirty: await buildLocalMutation({ ...deletion.mutation, metadataCrypto }),
+        local: deletion.local,
       });
       filesQueuedForDelete += 1;
     }
@@ -526,13 +487,6 @@ async function applyReconcileUpdatesInChunks(
       updates.slice(index, index + RECONCILE_UPDATE_CHUNK_SIZE),
     );
   }
-}
-
-function shouldRequireBaseBlob(
-  path: string,
-  remote: RemoteSyncEntryRow | null,
-): boolean {
-  return !!remote && !remote.deleted && !!remote.blobId && isAutoMergeTextPath(path);
 }
 
 async function mapWithConcurrency<T, U>(

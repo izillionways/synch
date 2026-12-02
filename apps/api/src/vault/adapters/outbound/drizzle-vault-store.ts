@@ -1,7 +1,9 @@
+import type { VaultListOptions } from "../../application/dto/vault-types";
 import { VaultApplicationError } from "../../application/errors/vault-errors";
-import { and, asc, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, getTableColumns, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 
 import type { AppDb } from "../../../db/client";
+import { readDefaultOrganizationIdForUser } from "../../../db/default-organization";
 import * as schema from "../../../db/d1";
 import type {
 	InactiveVaultCandidate,
@@ -11,21 +13,11 @@ import type {
 	VaultKeyWrapperRecord,
 	VaultRecord,
 } from "../../domain/types";
-import type {
-	VaultAuthorizationFacts,
-	VaultAuthorizationStore,
-} from "../../application/ports/outbound/vault-authorization-store";
-import type { VaultCatalogStore } from "../../application/ports/outbound/vault-catalog-store";
-import type { VaultKeyStore } from "../../application/ports/outbound/vault-key-store";
+import type { VaultAuthorizationFacts } from "../../domain/policy";
+import type { VaultStore } from "../../application/ports/outbound/vault-store";
 import type { VaultLifecycleStore } from "../../application/ports/outbound/vault-lifecycle-store";
 
-export class DrizzleVaultStore
-	implements
-		VaultAuthorizationStore,
-		VaultCatalogStore,
-		VaultKeyStore,
-		VaultLifecycleStore
-{
+export class DrizzleVaultStore implements VaultStore, VaultLifecycleStore {
 	constructor(private readonly db: AppDb) {}
 
 	async readVaultAuthorizationFacts(
@@ -79,23 +71,13 @@ export class DrizzleVaultStore
 
 	async listVaultsForUser(
 		userId: string,
-		options: { includeDeleting?: boolean } = {},
+		options: VaultListOptions = {},
 	): Promise<VaultRecord[]> {
 		const deletionFilter = options.includeDeleting
 			? undefined
 			: isNull(schema.vault.deletedAt);
 		const rows = await this.db
-			.select({
-				id: schema.vault.id,
-				organizationId: schema.vault.organizationId,
-				name: schema.vault.name,
-				activeKeyVersion: schema.vault.activeKeyVersion,
-				sharedAt: schema.vault.sharedAt,
-				createdAt: schema.vault.createdAt,
-				deletedAt: schema.vault.deletedAt,
-				purgeStatus: schema.vault.purgeStatus,
-				purgeError: schema.vault.purgeError,
-			})
+			.select(getTableColumns(schema.vault))
 			.from(schema.vault)
 			.innerJoin(
 				schema.member,
@@ -104,6 +86,7 @@ export class DrizzleVaultStore
 			.where(
 				and(
 					eq(schema.member.userId, userId),
+					options.organizationId !== undefined ? eq(schema.vault.organizationId, options.organizationId) : undefined,
 					deletionFilter,
 				),
 			)
@@ -120,19 +103,9 @@ export class DrizzleVaultStore
 	}
 
 	async countVaultsForOrganization(organizationId: string): Promise<number> {
-		const rows = await this.db
-			.select({
-				id: schema.vault.id,
-			})
-			.from(schema.vault)
-			.where(
-				and(
-					eq(schema.vault.organizationId, organizationId),
-					isNull(schema.vault.deletedAt),
-				),
-			);
-
-		return rows.length;
+		const [row] = await this.db.select({ total: count() }).from(schema.vault)
+			.where(and(eq(schema.vault.organizationId, organizationId), isNull(schema.vault.deletedAt)));
+		return row.total;
 	}
 
 	async listActiveVaultIdsForOrganization(
@@ -214,40 +187,10 @@ export class DrizzleVaultStore
 		return toVaultRecord(rows[0]);
 	}
 
-	async readDefaultOrganizationIdForUser(
-		userId: string,
-	): Promise<string | null> {
-		const rows = await this.db
-			.select({
-				organizationId: schema.member.organizationId,
-			})
-			.from(schema.member)
-			.where(eq(schema.member.userId, userId))
-			.orderBy(asc(schema.member.createdAt))
-			.limit(1);
-
-		return rows[0]?.organizationId ?? null;
+	readDefaultOrganizationIdForUser(userId: string): Promise<string | null> {
+		return readDefaultOrganizationIdForUser(this.db, userId);
 	}
 
-	async userIsOrganizationMember(
-		userId: string,
-		organizationId: string,
-	): Promise<boolean> {
-		const rows = await this.db
-			.select({
-				userId: schema.member.userId,
-			})
-			.from(schema.member)
-			.where(
-				and(
-					eq(schema.member.userId, userId),
-					eq(schema.member.organizationId, organizationId),
-				),
-			)
-			.limit(1);
-
-		return rows.length > 0;
-	}
 
 	async readVaultOrganizationId(vaultId: string): Promise<string | null> {
 		const rows = await this.db
@@ -443,17 +386,7 @@ export class DrizzleVaultStore
 		vaultId: string,
 	): Promise<typeof schema.vault.$inferSelect | null> {
 		const rows = await this.db
-			.select({
-				id: schema.vault.id,
-				organizationId: schema.vault.organizationId,
-				name: schema.vault.name,
-				activeKeyVersion: schema.vault.activeKeyVersion,
-				sharedAt: schema.vault.sharedAt,
-				createdAt: schema.vault.createdAt,
-				deletedAt: schema.vault.deletedAt,
-				purgeStatus: schema.vault.purgeStatus,
-				purgeError: schema.vault.purgeError,
-			})
+			.select(getTableColumns(schema.vault))
 			.from(schema.vault)
 			.innerJoin(
 				schema.vaultMembership,

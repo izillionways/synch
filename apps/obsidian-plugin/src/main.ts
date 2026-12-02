@@ -1,6 +1,7 @@
-import { Platform, Plugin, TFile, type TAbstractFile } from "obsidian";
+import { Notice, Platform, Plugin, setIcon, TFile, type TAbstractFile } from "obsidian";
 
-import { registerSynchCommands } from "./ui/commands";
+import { t } from "./i18n";
+import { registerSynchAccountCommands, registerSynchCommands } from "./ui/commands";
 import { SynchFileSizeBlockedDecorator } from "./ui/file-size/file-size-blocked-decorator";
 import { SynchOpenFilePresence } from "./ui/presence/open-file-presence";
 import { SynchMobileStatusIndicator } from "./ui/status/mobile-status-indicator";
@@ -21,6 +22,8 @@ const QUIT_IN_FLIGHT_SYNC_GRACE_MS = 3_000;
 
 export default class SynchPlugin extends Plugin {
   private controller: SynchPluginController | null = null;
+  private startupSyncNotice: Notice | null = null;
+  private waitingForStartupTransfer = false;
   private fileSizeBlockedDecorator: SynchFileSizeBlockedDecorator | null = null;
   private openFilePresence: SynchOpenFilePresence | null = null;
   private mobileStatusIndicator: SynchMobileStatusIndicator | null = null;
@@ -41,13 +44,29 @@ export default class SynchPlugin extends Plugin {
 
     // View types are app registrations and belong in the synchronous part of
     // `onload`, before the first `await`, so a leaf restored from the saved
-    // workspace can resolve its view without waiting on `initialize()`.
+    // workspace can resolve its view while local settings load.
     this.registerView(
       SYNCH_CONFLICT_VIEW_TYPE,
       (leaf) => new SynchConflictView(leaf, controller),
     );
+    this.registerView(
+      SYNCH_VERSION_HISTORY_VIEW_TYPE,
+      (leaf) => new SynchVersionHistoryView(leaf, controller),
+    );
 
-    await controller.initialize();
+    const layoutReady = new Promise<void>((resolve) => this.app.workspace.onLayoutReady(() => {
+      if (this.controller === controller) controller.registerVaultEvents();
+      resolve();
+    }));
+    await controller.initialize(layoutReady);
+    if (this.controller !== controller) return;
+
+    if (controller.isSyncEnabled() && controller.hasConnectedRemoteVault() && controller.getSyncState() !== "update_required") {
+      this.startupSyncNotice = new Notice(t("sync.state.syncing"), 0);
+      const spinner = this.startupSyncNotice.messageEl.createSpan({ cls: "synch-sync-spinner", prepend: true });
+      spinner.setAttribute("aria-hidden", "true");
+      setIcon(spinner, "loader-circle");
+    }
 
     this.registerObsidianProtocolHandler("synch-device-login", () => {
       // The device authorization manager remains the source of truth and
@@ -70,22 +89,17 @@ export default class SynchPlugin extends Plugin {
     this.openFilePresence = new SynchOpenFilePresence(this, controller);
     this.openFilePresence.initialize();
 
-    this.registerView(
-      SYNCH_VERSION_HISTORY_VIEW_TYPE,
-      (leaf) => new SynchVersionHistoryView(leaf, controller),
-    );
     this.settingsTab = new SynchSettingTab(this.app, this, controller);
     this.addSettingTab(this.settingsTab);
     registerSynchCommands(this, controller);
-    this.registerConnectivityEvents(controller);
     this.registerQuitGrace(controller);
 
     this.refreshUi();
 
-    this.app.workspace.onLayoutReady(() => {
-      controller.registerVaultEvents();
+    void layoutReady.then(() => {
+      if (this.controller !== controller) return;
       this.registerConflictViewEvents(controller);
-      void controller.ensureAutoSyncState();
+      void this.startSync(controller);
       void controller.ensureVersionHistoryPane();
       void this.fileSizeBlockedDecorator?.refresh();
       void this.openFilePresence?.syncSession();
@@ -93,7 +107,39 @@ export default class SynchPlugin extends Plugin {
   }
 
   onunload(): void {
-    void this.controller?.stop();
+    const controller = this.controller;
+    this.controller = null;
+    this.hideStartupSyncNotice();
+    void controller?.stop();
+  }
+
+  private async startSync(controller: SynchPluginController): Promise<void> {
+    try {
+      if (!await controller.waitForStartup()) return;
+      registerSynchAccountCommands(this, controller);
+      this.registerConnectivityEvents(controller);
+      await controller.ensureAutoSyncState();
+      // Realtime startup can return while the opening remote pull is still running.
+      if (this.controller === controller && this.startupSyncNotice) {
+        this.waitingForStartupTransfer = this.hasActiveStartupTransfer(controller);
+      }
+    } finally {
+      if (this.controller === controller) {
+        if (!this.waitingForStartupTransfer) this.hideStartupSyncNotice();
+        controller.finishVersionHistoryStartup();
+      }
+    }
+  }
+
+  private hasActiveStartupTransfer(controller: SynchPluginController): boolean {
+    const state = controller.getSyncState();
+    return state === "syncing" || state === "reconciling";
+  }
+
+  private hideStartupSyncNotice(): void {
+    this.startupSyncNotice?.hide();
+    this.startupSyncNotice = null;
+    this.waitingForStartupTransfer = false;
   }
 
   private registerQuitGrace(controller: SynchPluginController): void {
@@ -149,6 +195,9 @@ export default class SynchPlugin extends Plugin {
   }
 
   private refreshUi(): void {
+    if (this.startupSyncNotice && this.controller?.getSyncState() === "update_required") {
+      this.hideStartupSyncNotice();
+    }
     this.settingsTab?.refresh();
     this.mobileStatusIndicator?.refresh();
     this.statusBar?.refresh();
@@ -163,6 +212,9 @@ export default class SynchPlugin extends Plugin {
       this.fileSizeBlockedDecorator?.queueRefresh();
     }
     if (event.type === "sync-status-changed") {
+      if (this.waitingForStartupTransfer && this.controller && !this.hasActiveStartupTransfer(this.controller)) {
+        this.hideStartupSyncNotice();
+      }
       void this.openFilePresence?.syncSession();
     }
   }

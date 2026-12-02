@@ -22,8 +22,7 @@ import type { SyncVaultPathAliases, SyncVaultPathExclusions } from "../vault/por
 
 export interface PushMutationCommitterDeps extends SyncContentRuntimeDeps {
   diagnostics?: SyncDiagnostics;
-  getRemoteVaultKey: () => Uint8Array;
-  getSyncCryptoContext?: () => SyncCryptoContext;
+  syncCryptoContext: Pick<SyncCryptoContext, "encryptMetadata" | "decryptMetadata" | "encryptBlob">;
   isDeviceMutationExcluded?: (path: string) => boolean;
   assertUploadAllowed?: (path: string) => void;
   fileReader: LocalFileReader;
@@ -49,16 +48,8 @@ export interface PushConflictEvent {
 }
 
 export type PushMutationRejectionResult =
-  | {
-      status: "conflict";
-      conflictsCreated: number;
-      shouldPullAfterPush: false;
-    }
-  | {
-      status: "stale";
-      conflictsCreated: 0;
-      shouldPullAfterPush: true;
-    };
+  | { status: "conflict"; conflictsCreated: number }
+  | { status: "stale" };
 
 export interface PreparedPushMutation {
   kind: "ready";

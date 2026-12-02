@@ -1,23 +1,18 @@
-import { SYNC_WEBSOCKET_PROTOCOL } from "../../../../sync-access/application";
-import type {
-	PolicyUpdatedMessage,
-	PresenceAvailabilityMessage,
-	PresenceClearedMessage,
-	PresenceUpdatedMessage,
-	ServerControlMessage,
-	SocketSession,
-	StorageStatusUpdatedMessage,
-} from "../../../application/dto/types";
+import { selectSyncWebSocketProtocol } from "../../../../sync-access/adapters/inbound/http/request-auth";
+import type { ServerControlMessage, SocketSession } from "../../../application/dto/types";
+import { SocketBroadcaster } from "./socket-broadcaster";
 import type { SocketGateway } from "../../../application/ports/outbound";
 import { shouldReplaceSocketSession } from "../../../domain/socket-policy";
 
 type SocketAttachment = SocketSession & { connectionId: string };
 
 /** Durable Object socket adapter. Application code addresses sockets by opaque IDs. */
-export class CoordinatorSocketService implements SocketGateway {
+export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> implements SocketGateway {
 	private readonly connectionIds = new WeakMap<WebSocket, string>();
 
-	constructor(private readonly ctx: DurableObjectState) {}
+	constructor(private readonly ctx: DurableObjectState) {
+		super();
+	}
 
 	async openSocket(request: Request, socketSession: SocketSession): Promise<Response> {
 		const selectedProtocol = selectSyncWebSocketProtocol(request);
@@ -68,59 +63,12 @@ export class CoordinatorSocketService implements SocketGateway {
 		return socket ? this.trySend(socket, JSON.stringify(message)) : false;
 	}
 
-	broadcastStorageStatus(message: StorageStatusUpdatedMessage): void {
-		const encoded = JSON.stringify(message);
-		for (const socket of this.ctx.getWebSockets()) {
-			const session = this.readSocketSession(this.connectionIdFor(socket));
-			if (session?.wantsStorageStatus) this.trySend(socket, encoded);
-		}
+	protected socketsForBroadcast() {
+		return this.ctx.getWebSockets();
 	}
 
-	broadcastPolicyUpdated(message: PolicyUpdatedMessage): void {
-		const encoded = JSON.stringify(message);
-		for (const socket of this.ctx.getWebSockets()) this.trySend(socket, encoded);
-	}
-
-	broadcastPresenceToWatchers(
-		entryId: string,
-		excludedConnectionId: string,
-		message: PresenceUpdatedMessage | PresenceClearedMessage,
-	): void {
-		const encoded = JSON.stringify(message);
-		for (const socket of this.ctx.getWebSockets()) {
-			const connectionId = this.connectionIdFor(socket);
-			if (connectionId === excludedConnectionId) continue;
-			const session = connectionId
-				? this.readSocketSession(connectionId)
-				: null;
-			if (session?.wantsPresence && session.presenceWatchEntryIds.includes(entryId)) {
-				this.trySend(socket, encoded);
-			}
-		}
-	}
-
-	broadcastPresenceAvailability(excludedConnectionId?: string): boolean {
-		const watchers: WebSocket[] = [];
-		for (const socket of this.ctx.getWebSockets()) {
-			const connectionId = this.connectionIdFor(socket);
-			if (connectionId === excludedConnectionId || !connectionId) continue;
-			const session = this.readSocketSession(connectionId);
-			if (session?.wantsPresence) watchers.push(socket);
-		}
-		const enabled = watchers.length > 1;
-		const encoded = JSON.stringify({
-			type: "presence_availability",
-			enabled,
-		} satisfies PresenceAvailabilityMessage);
-		for (const socket of watchers) this.trySend(socket, encoded);
-		return enabled;
-	}
-
-	broadcastExcept(excludedConnectionId: string, message: ServerControlMessage): void {
-		const encoded = JSON.stringify(message);
-		for (const socket of this.ctx.getWebSockets()) {
-			if (this.connectionIdFor(socket) !== excludedConnectionId) this.trySend(socket, encoded);
-		}
+	protected sessionForBroadcast(socket: WebSocket): SocketSession | null {
+		return this.readSocketSession(this.connectionIdFor(socket));
 	}
 
 	closeSocket(connectionId: string, code: number, reason: string): void {
@@ -208,7 +156,7 @@ export class CoordinatorSocketService implements SocketGateway {
 		return null;
 	}
 
-	private trySend(socket: WebSocket, encoded: string): boolean {
+	protected trySend(socket: WebSocket, encoded: string): boolean {
 		if (socket.readyState !== WebSocket.OPEN) return false;
 		try {
 			socket.send(encoded);
@@ -231,13 +179,6 @@ export class CoordinatorSocketService implements SocketGateway {
 
 function readSerializedAttachment(socket: WebSocket): unknown {
 	return socket.deserializeAttachment() as unknown;
-}
-
-function selectSyncWebSocketProtocol(request: Request): string | null {
-	const header = request.headers.get("sec-websocket-protocol");
-	return header?.split(",").map((value) => value.trim()).includes(SYNC_WEBSOCKET_PROTOCOL)
-		? SYNC_WEBSOCKET_PROTOCOL
-		: null;
 }
 
 function isClosedWebSocketSendError(error: unknown): boolean {

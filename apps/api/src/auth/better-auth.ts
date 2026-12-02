@@ -1,4 +1,4 @@
-import { asc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
@@ -12,6 +12,7 @@ import {
 } from "better-auth/plugins";
 
 import type { AppDb } from "../db/client";
+import { readDefaultOrganizationIdForUser } from "../db/default-organization";
 import * as schema from "../db/d1";
 import {
 	isAllowlistExemptSource,
@@ -63,7 +64,8 @@ export function createBetterAuth(db: AppDb, config: BetterAuthConfig) {
 			google: optionalOAuthProvider(config.baseURL, "google", config.googleClientId, config.googleClientSecret),
 			github: optionalOAuthProvider(config.baseURL, "github", config.githubClientId, config.githubClientSecret),
 		},
-		baseURL: config.baseURL,
+		baseURL: new URL(config.baseURL).origin,
+		basePath: "/v1/auth",
 		secret: config.secret,
 		database: drizzleAdapter(db, {
 			provider: "sqlite",
@@ -237,22 +239,6 @@ export function createBetterAuth(db: AppDb, config: BetterAuthConfig) {
 }
 
 export type BetterAuth = ReturnType<typeof createBetterAuth>;
-
-async function readDefaultOrganizationIdForUser(
-	db: AppDb,
-	userId: string,
-): Promise<string | null> {
-	const rows = await db
-		.select({
-			organizationId: schema.member.organizationId,
-		})
-		.from(schema.member)
-		.where(eq(schema.member.userId, userId))
-		.orderBy(asc(schema.member.createdAt))
-		.limit(1);
-
-	return rows[0]?.organizationId ?? null;
-}
 
 async function setSessionActiveOrganization(
 	db: AppDb,

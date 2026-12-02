@@ -22,8 +22,7 @@ import type { SyncCursorStore, SyncMutationStore } from "../store/ports";
 import { SyncAutoLoopState, type SyncConnectionState } from "./auto-sync-state";
 import { SyncSessionSubscriptions } from "./auto-sync-subscriptions";
 import { AutoSyncTimers } from "./auto-sync-timers";
-import { PendingSyncWorkQueue } from "./auto-sync-work-queue";
-import { pullWithReadOnlySession } from "./pull-only-session";
+import { assertServerCursor, pullWithReadOnlySession, withIsolatedSession } from "./isolated-session";
 import type { PullMode } from "./pull-entry-state-internal";
 
 const DEFAULT_PUSH_DEBOUNCE_MS = 100;
@@ -71,6 +70,8 @@ export interface SyncAutoLoopDeps {
   onStorageQuotaExceeded?: () => void | Promise<void>;
 }
 
+export type SyncStopScope = "auto-sync" | "all-sessions";
+
 export type SyncTerminalStopReason =
   | { type: "sync_paused"; error: Error }
   | { type: "remote_vault_unavailable"; error: RemoteVaultUnavailableError }
@@ -81,11 +82,14 @@ export interface SyncRealtimeClientLike {
   openSession: SyncRealtimeClient["openSession"];
 }
 
+type SyncWork = "pull" | "push";
+
 export class SyncAutoLoop {
-  private readonly realtimeClient: SyncRealtimeClientLike;
   private realtimeSession: SyncRealtimeSession | null = null;
   private connectAttempt: { generation: number; promise: Promise<void> } | null = null;
   private connectionGeneration = 0;
+  private historyLifetime = new AbortController();
+  private historyQueue: Promise<void> | null = null;
   private drainPromise: Promise<void> | null = null;
   private pullOnlyPromise: Promise<void> | null = null;
   private readonly timers = new AutoSyncTimers();
@@ -94,10 +98,9 @@ export class SyncAutoLoop {
   private pushPriorityEntryIds: string[] = [];
   private readonly state: SyncAutoLoopState;
   private readonly subscriptions: SyncSessionSubscriptions;
-  private readonly pendingWork = new PendingSyncWorkQueue();
+  private readonly pendingWork = new Set<SyncWork>();
 
   constructor(private readonly deps: SyncAutoLoopDeps) {
-    this.realtimeClient = deps.realtimeClient;
     this.state = new SyncAutoLoopState(deps.onConnectionStateChange);
     this.subscriptions = new SyncSessionSubscriptions({
       getSession: () => this.realtimeSession,
@@ -120,8 +123,9 @@ export class SyncAutoLoop {
     return true;
   }
 
-  stop(): void {
+  stop(scope: SyncStopScope = "all-sessions"): void {
     this.state.stop();
+    if (scope === "all-sessions") this.cancelIsolatedHistory();
     this.connectionGeneration += 1;
     const session = this.realtimeSession;
     this.realtimeSession = null;
@@ -138,7 +142,7 @@ export class SyncAutoLoop {
     }
 
     this.timers.clear("push");
-    this.requestPush();
+    this.pendingWork.add("push");
     this.deps.onSyncScheduled?.();
   }
 
@@ -160,14 +164,14 @@ export class SyncAutoLoop {
     }
 
     if (this.shouldDeferSyncWork()) {
-      this.requestPush();
+      this.pendingWork.add("push");
       this.deps.onSyncDeferred?.();
       return;
     }
 
     this.deps.onSyncScheduled?.();
     this.timers.set("push", () => {
-      this.requestPush();
+      this.pendingWork.add("push");
       void this.drain();
     }, this.deps.pushDebounceMs ?? DEFAULT_PUSH_DEBOUNCE_MS);
   }
@@ -180,12 +184,12 @@ export class SyncAutoLoop {
     const run = this.state.generation;
     this.timers.clear("push");
     this.deps.onSyncScheduled?.();
-    this.requestPullWork(null);
-    this.requestPush();
+    this.pendingWork.add("pull");
+    this.pendingWork.add("push");
     await this.drain(true);
     return (
       this.state.isCurrent(run) &&
-      !this.hasPendingWork() &&
+      this.pendingWork.size === 0 &&
       !this.timers.has("syncRetry") &&
       !this.timers.has("reconnect")
     );
@@ -200,7 +204,7 @@ export class SyncAutoLoop {
    */
   async pullOnlyOnce(): Promise<void> {
     this.assertNoPullOnlySession();
-    if (this.isActive() || this.connectAttempt || this.drainPromise) {
+    if (this.isActive() || this.connectAttempt || this.drainPromise || this.historyQueue) {
       throw new Error(
         "Pull-only sync requires the auto-sync loop and all in-flight sync work to be stopped.",
       );
@@ -221,12 +225,12 @@ export class SyncAutoLoop {
     }
   }
 
-  requestPull(targetCursor: number | null = null): void {
+  requestPull(): void {
     if (!this.isActive()) {
       return;
     }
 
-    this.requestPullWork(targetCursor);
+    this.pendingWork.add("pull");
     if (this.shouldDeferSyncWork()) {
       this.deps.onSyncDeferred?.();
       return;
@@ -257,6 +261,7 @@ export class SyncAutoLoop {
 
   async ensureRealtimeSession(): Promise<void> {
     const run = this.state.generation;
+    if (this.historyQueue) await this.historyQueue;
     while (this.state.isCurrent(run)) {
       // The socket is assigned before initialization finishes. Every caller
       // must join that initialization before treating the session as ready.
@@ -276,6 +281,37 @@ export class SyncAutoLoop {
       if (attempt.generation === this.connectionGeneration || this.timers.has("reconnect")) {
         return;
       }
+    }
+  }
+
+  cancelIsolatedHistory(): void {
+    if (!this.historyQueue) return;
+    this.historyLifetime.abort();
+    this.historyLifetime = new AbortController();
+  }
+
+  async withHistorySession<T>(work: (session: SyncRealtimeSession) => Promise<T>): Promise<T> {
+    if (this.isActive()) return this.withRealtimeSession(work);
+    this.assertNoPullOnlySession();
+    const store = this.deps.getSyncStore();
+    if (!store) throw new Error("Sync store is not initialized.");
+
+    // The server allows one socket per device and vault. Also wait for any
+    // handshake that was still in flight when the previous auto loop stopped.
+    const previous = this.historyQueue ?? this.connectAttempt?.promise;
+    const { signal } = this.historyLifetime;
+    const open = async () => {
+      if (signal.aborted) throw new Error("Sync session was stopped.");
+      const cursor = await store.getCursor();
+      return withIsolatedSession(this.deps, cursor, work, { signal });
+    };
+    const request = previous ? previous.then(open, open) : open();
+    const done = request.then(() => {}, () => {});
+    this.historyQueue = done;
+    try {
+      return await request;
+    } finally {
+      if (this.historyQueue === done) this.historyQueue = null;
     }
   }
 
@@ -322,9 +358,8 @@ export class SyncAutoLoop {
 
   private callbacksForConnection(generation: number, vaultId: string): SyncRealtimeCallbacks {
     return guardRealtimeCallbacks(() => this.isCurrentConnection(generation), {
-      onCursorAdvanced: (nextCursor) => {
-        this.requestPull(nextCursor);
-      },
+      // Pulls read from the stored cursor to the server's latest snapshot.
+      onCursorAdvanced: () => this.requestPull(),
       onStorageStatusUpdated: (status) => {
         this.deps.onStorageStatusChange?.(status);
       },
@@ -381,7 +416,7 @@ export class SyncAutoLoop {
       if (!this.isCurrentConnection(generation)) return;
       const cursor = await store.getCursor();
       if (!this.isCurrentConnection(generation)) return;
-      session = await this.realtimeClient.openSession(
+      session = await this.deps.realtimeClient.openSession(
         this.deps.getApiBaseUrl(),
         token,
         cursor,
@@ -393,12 +428,7 @@ export class SyncAutoLoop {
       }
 
       this.realtimeSession = session;
-      if (cursor > session.serverCursor) {
-        throw new SyncRealtimeError(
-          "cursor_ahead_of_server",
-          "Sync was paused because this device's sync history no longer matches the remote vault. To resume syncing, disconnect and reconnect the remote vault in Synch settings.",
-        );
-      }
+      assertServerCursor(cursor, session.serverCursor);
       this.reconnectAttempt = 0;
       this.timers.clear("reconnect");
       this.subscriptions.restore(session);
@@ -408,13 +438,13 @@ export class SyncAutoLoop {
       const needsPull = session.serverCursor > cursor || await this.deps.hasNewlyIncludedFiles?.();
       if (!this.isCurrentConnection(generation)) return;
       if (needsPull) {
-        this.requestPullWork(session.serverCursor);
+        this.pendingWork.add("pull");
         this.reportQueuedWork();
       }
       this.state.set("live");
-      if (this.hasPendingWork() && !this.shouldDeferSyncWork()) {
+      if (this.pendingWork.size > 0 && !this.shouldDeferSyncWork()) {
         void this.drain();
-      } else if (!this.hasPendingWork()) {
+      } else if (this.pendingWork.size === 0) {
         this.deps.onIdle?.();
       }
     } catch (error) {
@@ -507,7 +537,7 @@ export class SyncAutoLoop {
 
     // These changes are already durable. A reconnect within this run must keep
     // their upload notification even when the originating session was replaced.
-    this.requestPush();
+    this.pendingWork.add("push");
     this.reportQueuedWork();
     return true;
   }
@@ -525,7 +555,7 @@ export class SyncAutoLoop {
       if (this.state.isCurrent(run)) await this.drain(force);
       return;
     }
-    if (!this.hasPendingWork()) {
+    if (this.pendingWork.size === 0) {
       return;
     }
 
@@ -551,7 +581,7 @@ export class SyncAutoLoop {
 
     if (
       this.state.isCurrent(run) &&
-      !this.hasPendingWork() &&
+      this.pendingWork.size === 0 &&
       !this.timers.has("reconnect") &&
       !this.timers.has("syncRetry")
     ) {
@@ -563,7 +593,7 @@ export class SyncAutoLoop {
   private shouldContinueDrain(): boolean {
     return (
       this.isActive() &&
-      this.hasPendingWork() &&
+      this.pendingWork.size > 0 &&
       !this.timers.has("reconnect") &&
       !this.timers.has("syncRetry") &&
       !this.shouldDeferSyncWork()
@@ -572,104 +602,27 @@ export class SyncAutoLoop {
 
   private async runDrainLoop(run: number): Promise<void> {
     this.state.set("draining");
-    while (this.state.isCurrent(run) && this.hasPendingWork()) {
-      const work = this.takePendingWork();
-      const shouldPush = work.push;
-      const shouldPull = work.pullTargetCursor !== null;
-
-      let shouldPullNow = shouldPull;
-      let pushCompleted = !shouldPush;
-      let staleMutations: StalePushMutation[] = [];
+    while (this.state.isCurrent(run) && this.pendingWork.size > 0) {
+      // New notifications stay queued while this batch is in flight.
+      const remaining = new Set(this.pendingWork);
+      this.pendingWork.clear();
       try {
-        let session: SyncRealtimeSession | null = null;
-        if (shouldPush || shouldPullNow) {
-          await this.ensureRealtimeSession();
-          if (!this.state.isCurrent(run)) return;
-          session = this.realtimeSession;
-          if (!session) {
-            if (shouldPush) {
-              this.requestPush();
-            }
-            if (shouldPullNow) {
-              this.requestPullWork(work.pullTargetCursor);
-            }
-            if (!this.timers.has("reconnect")) {
-              this.scheduleSyncRetry();
-            }
-            return;
-          }
+        await this.ensureRealtimeSession();
+        if (!this.state.isCurrent(run)) return;
+        const session = this.realtimeSession;
+        if (!session) {
+          for (const work of remaining) this.pendingWork.add(work);
+          if (!this.timers.has("reconnect")) this.scheduleSyncRetry();
+          return;
         }
-
-        // Recovery may have requested that a pending path owner commit first.
-        if (shouldPullNow && !(shouldPush && this.pushPriorityEntryIds.length)) {
-          if (!session) {
-            throw new Error("Sync realtime session is not connected.");
-          }
-          await this.deps.pullOnce(session);
-          if (!this.state.isCurrent(run)) return;
-          shouldPullNow = false;
-        }
-        if (shouldPush) {
-          if (!session) {
-            throw new Error("Sync realtime session is not connected.");
-          }
-          const pushResult = await this.deps.pushPendingMutations(
-            session,
-            () => !this.state.isCurrent(run) || this.pendingWork.pullTargetCursor !== null,
-            { priorityEntryIds: this.pushPriorityEntryIds },
-          );
-          if (!this.state.isCurrent(run)) return;
-          pushCompleted = true;
-          if (!pushResult.hasMore) this.pushPriorityEntryIds = [];
-          staleMutations = pushResult.staleMutations ?? [];
-          if (pushResult.stopReason === "storage_quota_exceeded") {
-            try {
-              await this.deps.onStorageQuotaExceeded?.();
-            } finally {
-              if (this.state.isCurrent(run)) {
-                this.stop();
-                this.deps.onTerminalStop?.({ type: "storage_quota_exceeded" });
-              }
-            }
-            return;
-          }
-          shouldPullNow = shouldPullNow || pushResult.shouldPullAfterPush;
-          if (pushResult.hasMore) {
-            this.requestPush();
-          }
-        }
-        if (shouldPullNow) {
-          if (!session) {
-            throw new Error("Sync realtime session is not connected.");
-          }
-          await this.deps.pullOnce(session);
-          if (!this.state.isCurrent(run)) return;
-          shouldPullNow = false;
-        }
-        if (session && staleMutations.length > 0) {
-          let unresolved = await this.unresolvedStaleEntries(staleMutations);
-          if (!this.state.isCurrent(run)) return;
-          if (unresolved.length > 0 && this.deps.recoverEntryStates) {
-            await this.deps.recoverEntryStates(session, unresolved);
-            if (!this.state.isCurrent(run)) return;
-            unresolved = await this.unresolvedStaleEntries(staleMutations);
-            if (!this.state.isCurrent(run)) return;
-          }
-          if (unresolved.length > 0) {
-            // An empty delta is not progress. Keep the pending mutations and
-            // back off even if unrelated entries were committed successfully.
-            throw new SyncRealtimeError(
-              "stale_revision",
-              "Sync could not reconcile an outdated file revision. Local changes are preserved; retrying with backoff.",
-            );
-          }
-        }
+        await this.runBatch(run, session, remaining);
+        if (!this.state.isCurrent(run)) return;
         this.resetSyncRetry();
       } catch (error) {
         if (!this.state.isCurrent(run)) return;
         if (error instanceof RecoveryPendingDependenciesError) {
           this.pushPriorityEntryIds = error.entryIds;
-          this.requestPush();
+          remaining.add("push");
         }
         if (isCursorAheadOfServerError(error)) {
           this.stop();
@@ -683,18 +636,80 @@ export class SyncAutoLoop {
           return;
         }
 
-        if (shouldPush && !pushCompleted) {
-          this.requestPush();
-        }
-        if (shouldPullNow) {
-          this.requestPullWork(work.pullTargetCursor);
-        }
+        for (const work of remaining) this.pendingWork.add(work);
         if (!isRealtimeConnectionError(error) && !(error instanceof DeviceFileRulesChangedError)) {
           this.handleError(error);
         }
         this.scheduleSyncRetry();
         return;
       }
+    }
+  }
+
+  private async runBatch(
+    run: number,
+    session: SyncRealtimeSession,
+    remaining: Set<SyncWork>,
+  ): Promise<void> {
+    // Recovery can require a local path owner to commit before the next pull.
+    const pushFirst = remaining.has("push") && this.pushPriorityEntryIds.length > 0;
+    if (remaining.has("pull") && !pushFirst) {
+      await this.deps.pullOnce(session);
+      if (!this.state.isCurrent(run)) return;
+      remaining.delete("pull");
+    }
+
+    if (!remaining.has("push")) return;
+    const result = await this.deps.pushPendingMutations(
+      session,
+      () => !this.state.isCurrent(run) || this.pendingWork.has("pull"),
+      { priorityEntryIds: this.pushPriorityEntryIds },
+    );
+    if (!this.state.isCurrent(run)) return;
+    remaining.delete("push");
+    if (!result.hasMore) this.pushPriorityEntryIds = [];
+    if (result.stopReason === "storage_quota_exceeded") {
+      try {
+        await this.deps.onStorageQuotaExceeded?.();
+      } finally {
+        if (this.state.isCurrent(run)) {
+          this.stop();
+          this.deps.onTerminalStop?.({ type: "storage_quota_exceeded" });
+        }
+      }
+      return;
+    }
+
+    if (result.hasMore) this.pendingWork.add("push");
+    if (result.shouldPullAfterPush) remaining.add("pull");
+    if (remaining.has("pull")) {
+      await this.deps.pullOnce(session);
+      if (!this.state.isCurrent(run)) return;
+      remaining.delete("pull");
+    }
+    if (result.staleMutations?.length) {
+      await this.recoverStaleMutations(run, session, result.staleMutations);
+    }
+  }
+
+  private async recoverStaleMutations(
+    run: number,
+    session: SyncRealtimeSession,
+    mutations: StalePushMutation[],
+  ): Promise<void> {
+    let unresolved = await this.unresolvedStaleEntries(mutations);
+    if (!this.state.isCurrent(run) || unresolved.length === 0) return;
+    if (this.deps.recoverEntryStates) {
+      await this.deps.recoverEntryStates(session, unresolved);
+      if (!this.state.isCurrent(run)) return;
+      unresolved = await this.unresolvedStaleEntries(mutations);
+    }
+    if (this.state.isCurrent(run) && unresolved.length > 0) {
+      // An empty delta is not progress, even if unrelated entries committed.
+      throw new SyncRealtimeError(
+        "stale_revision",
+        "Sync could not reconcile an outdated file revision. Local changes are preserved; retrying with backoff.",
+      );
     }
   }
 
@@ -734,7 +749,7 @@ export class SyncAutoLoop {
       delayMs: delay,
     });
     this.timers.set("syncRetry", () => {
-      if (!this.isActive() || !this.hasPendingWork()) {
+      if (!this.isActive() || this.pendingWork.size === 0) {
         return;
       }
 
@@ -762,22 +777,6 @@ export class SyncAutoLoop {
     } else {
       this.deps.onSyncScheduled?.();
     }
-  }
-
-  private requestPush(): void {
-    this.pendingWork.requestPush();
-  }
-
-  private requestPullWork(targetCursor: number | null): void {
-    this.pendingWork.requestPull(targetCursor);
-  }
-
-  private hasPendingWork(): boolean {
-    return this.pendingWork.hasPendingWork();
-  }
-
-  private takePendingWork() {
-    return this.pendingWork.takePendingWork();
   }
 
   private handleError(error: unknown): void {

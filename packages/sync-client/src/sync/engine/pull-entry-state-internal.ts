@@ -7,7 +7,9 @@ import type {
   TextMergeIntent,
 } from "../store/store";
 
-export const DEFAULT_PREPARE_CONCURRENCY = 25;
+// Group preparation is byte-budgeted; retain a separate work/network cap for
+// small files and legacy servers that do not advertise encrypted blob sizes.
+export const DEFAULT_PREPARE_CONCURRENCY = 10;
 
 export type PullMode = "bidirectional" | "read-only";
 
@@ -86,14 +88,16 @@ export type PreparedConflictCopy = {
 };
 
 export type PreparedPendingConflict = PreparedConflictCopy & {
-  plan: PlannedEntryState;
   merge: PreparedPendingMerge | null;
 };
 
-export type PreparedPathBatch = {
-  plans: PlannedEntryState[];
-  pathsToRemove: string[];
-  blobs: PreparedEntryBlob[];
+export type PreparedVaultWrite = {
+  path: string;
+  blob: PreparedEntryBlob;
+  action:
+    | { kind: "write" }
+    | { kind: "journal"; pendingMutationId: string | null; sourceText?: string }
+    | Extract<PreparedPendingMerge, { kind: "local" | "remote-text" | "already-present" }>;
 };
 
 export function uniqueSyncPaths(
@@ -139,33 +143,6 @@ export async function mapWithConcurrency<TInput, TOutput>(
   );
 
   return results;
-}
-
-export function groupPendingConflictsByPlan(
-  pendingConflicts: ReadonlyArray<PreparedPendingConflict>,
-): Map<PlannedEntryState, PreparedPendingConflict[]> {
-  const grouped = new Map<PlannedEntryState, PreparedPendingConflict[]>();
-  for (const pendingConflict of pendingConflicts) {
-    const conflicts = grouped.get(pendingConflict.plan) ?? [];
-    conflicts.push(pendingConflict);
-    grouped.set(pendingConflict.plan, conflicts);
-  }
-  return grouped;
-}
-
-export function uniquePendingConflicts(
-  pendingConflicts: ReadonlyArray<PreparedPendingConflict>,
-): PreparedPendingConflict[] {
-  const seen = new Set<string>();
-  const unique: PreparedPendingConflict[] = [];
-  for (const pendingConflict of pendingConflicts) {
-    if (seen.has(pendingConflict.pending.mutationId)) {
-      continue;
-    }
-    seen.add(pendingConflict.pending.mutationId);
-    unique.push(pendingConflict);
-  }
-  return unique;
 }
 
 export function pathsToRemoveForPlan(
