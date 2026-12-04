@@ -1,9 +1,9 @@
 import type { WebSocket as WsWebSocket } from "ws";
 
-import type { ServerControlMessage, SocketSession } from "../../../server/features/sync-coordinator/application/dto/types";
-import { SocketBroadcaster } from "../../../server/features/sync-coordinator/adapters/outbound/socket/socket-broadcaster";
-import type { SocketGateway } from "../../../server/features/sync-coordinator/application/ports/outbound";
-import { shouldReplaceSocketSession } from "../../../server/features/sync-coordinator/domain/socket-policy";
+import type { ServerControlMessage, SocketGateway } from "../../../server/modules/sync";
+import type { SocketSession } from "../../../server/engine";
+import { shouldReplaceSocketSession } from "../../../server/engine";
+import { SocketBroadcaster } from "../../../server/modules/sync";
 
 type SocketRecord = { id: string; session: SocketSession };
 

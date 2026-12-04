@@ -1,7 +1,6 @@
 import { createPasswordWrappedRemoteVaultKey, unwrapRemoteVaultKeyWithPassword } from "../../../../packages/vault-crypto/src/crypto";
-import { SharingClient } from "../../../../packages/sync-client/src/sharing/client";
-import { SharingManager, type StoredKeyReceiver } from "../../../../packages/sync-client/src/sharing/manager";
-import type { HttpClient } from "../../../../packages/sync-client/src/http/request";
+import { SharingClient, SharingManager, type StoredKeyReceiver } from "../../../../packages/sync-client/src/remote";
+import type { HttpClient } from "../../../../packages/sync-client/src/http";
 import { serve, type ServerType } from "@hono/node-server";
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
@@ -14,15 +13,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import Database from "better-sqlite3";
 
-import { parseOidcProviderConfig, type OidcProviderConfig } from "../../src/server/features/auth/policies/oidc";
-import { OIDC_RETRY_COOLDOWN_MS } from "../../src/server/features/auth/oidc-auth";
+import { parseOidcProviderConfig, type OidcProviderConfig } from "../../src/server/modules/auth/oidc/config";
+import { OIDC_RETRY_COOLDOWN_MS } from "../../src/server/modules/auth/oidc/auth";
 import { createNodeRuntime } from "../../src/deploy/targets/node-community/application";
 import { createNodeWebSocketUpgradeHandler } from "../../src/deploy/runtimes/node/websocket";
 import { LocalDiskBlobObjectStorage } from "../../src/deploy/runtimes/node/local-disk-object-storage";
 import {
 	SYNC_WEBSOCKET_AUTH_PROTOCOL_PREFIX,
 	SYNC_WEBSOCKET_PROTOCOL,
-} from "../../src/server/features/sync-access/application";
+} from "../../src/server/modules/sync";
 import { createApiRequest, createTestApiClient, uniqueId } from "../helpers/api-client";
 import { createFakeIdp } from "../helpers/fake-idp";
 import { startFakeIdpServer } from "./fake-idp-server";

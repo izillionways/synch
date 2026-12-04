@@ -1,3 +1,4 @@
+import { testSyncStore } from "@synch/sync-client/testing/contracts";
 import Dexie from "dexie/dist/dexie.mjs";
 import { getOrCreateLocalVaultId } from "./dexie-store/local-vault";
 import { decryptSyncMetadata, encryptSyncMetadata } from "@synch/sync-client/core";
@@ -29,6 +30,21 @@ async function openTestStore() {
 }
 
 describe("DexieSyncStore", () => {
+  it("reopens a download journal with binary ciphertext intact", async () => {
+    const plugin = createPlugin();
+    const store = await createDexieSyncStore(plugin);
+    const ciphertext = Uint8Array.of(0, 1, 255);
+    await store.textMerges.put({
+      kind: "download", entryId: "file", path: "file.bin", revision: 1, remoteUpdatedAt: 1,
+      journalId: "install", createdAt: 1, pendingMutationId: null, source: null,
+      target: { blobId: "new", hash: "b", ciphertext },
+    });
+    await store.close();
+    const reopened = await createDexieSyncStore(plugin);
+    onTestFinished(() => reopened.close());
+    expect(await reopened.textMerges.get("file")).toMatchObject({ target: { ciphertext } });
+  });
+
   it("preserves both sides of concurrent local and remote writes", async () => {
     const store = await openTestStore();
     const entry = { entryId: "note", path: "note.md", deleted: false, updatedAt: 1 };
@@ -581,3 +597,5 @@ function createPlugin() {
   plugin.saveData = async () => { throw new Error("dexie sync store should not write plugin data"); };
   return plugin;
 }
+
+testSyncStore(openTestStore);

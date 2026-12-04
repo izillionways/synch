@@ -1,35 +1,27 @@
-import type { SharingService } from "../features/sharing/application";
-import { registerSharingRoutes } from "../features/sharing/adapters/routes";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import type { SharingService } from "../modules/sharing";
+import { registerSharingRoutes } from "../modules/sharing";
 
-import type { AuthProviders } from "../features/auth/page-data";
-import { registerAuthPageRoutes } from "../features/auth/page-routes";
-import type { AuthHttpHandler } from "../features/auth/routes";
-import { registerAuthRoutes } from "../features/auth/routes";
-import type { SessionReader } from "../features/auth/session";
-import { onError } from "./errors";
-import { createRequireTrustedWriteOrigin } from "../platform/http/trusted-write-origin";
-import { registerPluginVersionRoutes } from "../features/plugin-version/routes";
-import { registerRedirectRoutes } from "../features/redirect/routes";
-import type { IssueSyncToken } from "../features/sync-access/application";
-import { mapSyncAccessApplicationError } from "../features/sync-access/adapters/inbound/http/error-mapper";
-import { registerSyncAccessRoutes } from "../features/sync-access/adapters/inbound/http/routes";
-import type {
-	DownloadBlob,
-	UploadBlob,
-} from "../features/sync-blob-transfer/application";
-import { mapBlobTransferApplicationError } from "../features/sync-blob-transfer/adapters/inbound/http/error-mapper";
-import { registerBlobTransferRoutes } from "../features/sync-blob-transfer/adapters/inbound/http/routes";
-import { registerCoordinatorAdminRoutes } from "../features/sync-coordinator/adapters/inbound/http/admin-routes";
+import type { AuthHttpHandler, SessionReader } from "../modules/auth";
+import { registerAuthPageRoutes, registerAuthRoutes } from "../modules/auth";
+import type { AuthProviders } from "../modules/auth/pages/data";
+import { registerPluginVersionRoutes } from "../modules/plugin-version";
+import { registerRedirectRoutes } from "../modules/redirect";
+import type { CoordinatorClient, DownloadBlob, IssueSyncToken, UploadBlob } from "../modules/sync";
 import {
+	mapBlobTransferApplicationError,
+	mapSyncAccessApplicationError,
+	registerBlobTransferRoutes,
+	registerCoordinatorAdminRoutes,
 	registerCoordinatorProxyRoutes,
+	registerSyncAccessRoutes,
 	type CoordinatorRequestTokenVerifier,
-} from "../features/sync-coordinator/adapters/inbound/http/proxy-routes";
-import type { CoordinatorProxyRepository } from "../features/sync-coordinator/adapters/outbound/durable-object-rpc/coordinator-proxy-repository";
-import { registerVaultRoutes } from "../features/vault/adapters/inbound/http/routes";
-import { mapVaultApplicationError } from "../features/vault/adapters/inbound/http/error-mapper";
-import type { VaultService } from "../features/vault/application";
+} from "../modules/sync";
+import type { VaultService } from "../modules/vault";
+import { mapVaultApplicationError, registerVaultRoutes } from "../modules/vault";
+import { createRequireTrustedWriteOrigin } from "../platform/http/trusted-write-origin";
+import { onError } from "./errors";
 
 export type AppDependencies = {
 	sharing: SharingService;
@@ -39,7 +31,7 @@ export type AppDependencies = {
 	syncTokenRequestVerifier: CoordinatorRequestTokenVerifier;
 	uploadBlob: UploadBlob;
 	downloadBlob: DownloadBlob;
-	coordinatorProxyRepository: CoordinatorProxyRepository;
+	coordinatorClient: CoordinatorClient;
 	vaultService: VaultService;
 	routes?: {
 		register(app: Hono, context: {
@@ -57,7 +49,7 @@ export type AppConfig = {
 	adminToken?: string;
 };
 
-export type { VaultRecord } from "../features/vault/application";
+export type { VaultRecord } from "../modules/vault";
 
 export function createApp(deps: AppDependencies, config: AppConfig): Hono {
 	const app = new Hono();
@@ -105,10 +97,10 @@ export function createApp(deps: AppDependencies, config: AppConfig): Hono {
 	});
 	registerCoordinatorProxyRoutes(app, {
 		syncTokenVerifier: deps.syncTokenRequestVerifier,
-		coordinatorProxyRepository: deps.coordinatorProxyRepository,
+		coordinatorClient: deps.coordinatorClient,
 	});
 	registerCoordinatorAdminRoutes(app, {
-		coordinatorProxyRepository: deps.coordinatorProxyRepository,
+		coordinatorClient: deps.coordinatorClient,
 		adminToken: config.adminToken,
 	});
 

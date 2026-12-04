@@ -8,7 +8,8 @@ adapters and runtime entrypoints.
 
 | Location | Responsibility |
 | --- | --- |
-| `src/server/features/` | Auth, billing, subscriptions, sharing, vaults, sync access, blob transfer and per-vault coordination |
+| `src/server/modules/` | Auth, billing, subscriptions, vaults, sharing, sync transport, plugin versions and redirects |
+| `src/server/engine/` | Per-vault state, mutations, history, blob accounting, connections and maintenance |
 | `src/server/composition/` | Connect the API and coordinator to the supplied policies, storage and transport |
 | `src/server/http/`, `src/server/platform/` | Common HTTP routes, error handling and shared utilities |
 | `src/server/db/`, `drizzle/`, `drizzle-do/` | Shared schemas and migrations |
@@ -20,39 +21,27 @@ adapters and runtime entrypoints.
 
 ## Dependency boundaries
 
-Feature `domain/` code holds policies and data rules. `application/` code orders
-use cases and depends on persistence/transport contracts. `adapters/` implements
-those contracts and translates HTTP, RPC, WebSocket, database and provider data.
-Use `server/composition/` for common wiring. Each entrypoint in `deploy/targets/`
-combines an edition and a runtime. The default Wrangler target serves Community.
-The managed environment selects its own Worker and queue consumers. Existing
-Community installations can also load the Worker through `src/index.ts`.
-The sync testkit uses `src/self-host.ts` to launch Node across checkout versions. Small features need not duplicate every directory level.
+Group operations by feature. Keep policy functions independent of HTTP, databases
+and provider SDKs. Share queries where operations need the same persistence rules.
+Import other modules through their public entrypoints. The browser reads auth page
+data through `modules/auth/pages/data`. Only Managed loads `modules/billing/managed`.
 
-Application and domain code must not import HTTP handlers, database adapters,
-runtime entrypoints, or framework/provider SDKs. Pure shared types, policies,
-validation and logging can be reused. `test/unit/architecture.test.ts` checks
-direct imports, re-exports and dynamic imports for these forbidden dependencies.
-It runs with the normal unit suite. Cross-feature calls should use application
-contracts or shared domain policies rather than reaching into another adapter.
+Each vault has one engine instance. The engine owns its SQLite transactions,
+access decisions and maintenance work. It receives the access snapshot, plan
+limits, token verifier and external storage through `createVaultEngine`.
+The engine exposes grouped entry, blob, vault, connection, access and maintenance operations.
+The sync module translates HTTP, WebSocket and coordinator requests and responses.
+`server/composition` connects these operations to the engine and the account database.
 
-### Sharing
+Each entrypoint in `deploy/targets` combines an edition and a runtime. The default
+Wrangler target serves Community. Managed selects its own Worker and queue consumers.
+Existing Community installations can load the Worker through `src/index.ts`.
+The sync testkit uses `src/self-host.ts` to launch Node across checkout versions.
 
-`src/server/composition/features/create-sharing-feature.ts` selects the store and email
-adapter. `src/server/features/sharing/application/service.ts` binds the public methods of these
-focused services:
+`test/unit/architecture.test.ts` checks module boundaries, policies and target isolation.
 
-- `authorization.ts`: organization membership, manager privileges and key-setup access.
-- `organization-service.ts`: organization views, names and member changes.
-- `invitation-service.ts`: recipient checks, seat reservations and delivery cooldowns.
-- `key-request-service.ts`: enrollment/recovery, approval and encrypted wrapper completion.
-- `refresh.ts`: durable refresh retries and expired-request cleanup.
-
-`SharingAccess` separately enforces active enrollment before sync token issuance.
-Key setup may admit a pending member; sync must not. Preserve that distinction.
-The server stores and transfers encrypted envelopes, never plaintext vault keys.
-Membership and wrapper changes retain the store's conditional writes and batches.
-Refresh completion must match the queued revision so it cannot erase newer work.
+See the [module guide](src/server/modules/README.md) for ownership, sharing rules,
+and examples of tests at each boundary.
 
 ### Coordinator maintenance
 
@@ -65,8 +54,8 @@ Node shutdown cancels the timer but leaves persisted jobs recoverable on restart
 The parity tests exercise both adapters against real SQLite. Preserve the early
 return for an already-earlier job: scheduling from the mutation path should not
 rewrite the same job or reset its alarm. See the
-[coordinator guide](src/server/features/sync-coordinator/README.md) for transaction, blob accounting,
-purge and repair invariants, and the [billing guide](src/server/features/billing/README.md) for
+[vault engine guide](src/server/engine/README.md) for transaction, blob accounting,
+purge and repair invariants, and the [billing guide](src/server/modules/billing/README.md) for
 payment-provider boundaries.
 
 ## Validation

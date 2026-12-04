@@ -1,22 +1,20 @@
-import type { AuthPlugin, AuthFeatureConfig } from "../features/auth/better-auth";
-import { createApp, type AppDependencies } from "../http/app";
-import type { SubscriptionPolicyReader } from "../features/subscription/application";
-import type { VaultPurgeQueue } from "../features/vault/application/ports/outbound/vault-purge-queue";
-import { createSharingFeature } from "./features/create-sharing-feature";
-import { createAuthFeature } from "./features/create-auth-feature";
-import { createVaultService } from "./features/create-vault-feature";
-import { createSyncAccessFeature } from "./features/create-sync-access-feature";
-import { BlobTransferService } from "../features/sync-blob-transfer/application/services/blob-transfer-service";
-import { CoordinatorBlobStagerAdapter } from "../features/sync-blob-transfer/adapters/outbound/coordinator-blob-stager";
 import type { AppDb } from "../db/client";
-import type { CoordinatorProxyRepository } from "../features/sync-coordinator/adapters/outbound/durable-object-rpc/coordinator-proxy-repository";
-import type { BlobObjectStorage } from "../features/sync-blob-transfer/application/ports/outbound/blob-object-storage";
+import { createApp, type AppDependencies } from "../http/app";
+import type { AuthFeatureConfig, AuthPlugin } from "../modules/auth";
+import type { SubscriptionPolicyReader } from "../modules/subscription";
+import type { BlobObjectStorage, CoordinatorClient } from "../modules/sync";
+import { BlobTransferService, CoordinatorBlobStagerAdapter } from "../modules/sync";
+import type { VaultPurgeQueue } from "../modules/vault";
 import { blobObjectKey } from "../platform/blob/object-key";
+import { createAuthFeature } from "./auth";
+import { createSharingFeature } from "./sharing";
+import { createSyncAccessFeature } from "./sync-access";
+import { createVaultService } from "./vault";
 
 export type ApiApplicationDependencies = {
 	db: AppDb;
 	blobStorage: BlobObjectStorage;
-	coordinator: CoordinatorProxyRepository;
+	coordinator: CoordinatorClient;
 	policyReader: SubscriptionPolicyReader;
 	vaultPurgeQueue: VaultPurgeQueue;
 	authPlugins?: AuthPlugin[];
@@ -84,7 +82,7 @@ export function createApiApplication(
 				uploadBlob: blobTransfer,
 				downloadBlob: blobTransfer,
 				vaultService,
-				coordinatorProxyRepository: coordinator,
+				coordinatorClient: coordinator,
 				routes: deps.routes,
 			},
 			{

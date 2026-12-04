@@ -1,11 +1,7 @@
 import { createPasswordWrappedRemoteVaultKey } from "@synch/vault-crypto";
 import { describe, expect, it, vi } from "vitest";
-import { createManager, remoteVaultSummary } from "./manager-test-helpers";
-import type {
-  RemoteVaultBootstrapResponse,
-  RemoteVaultSummaryResponse,
-  StoredRemoteVaultKeySecret,
-} from "./types";
+import { createManager, remoteVaultSummary } from "./__tests__/manager";
+import type { RemoteVaultBootstrapResponse, RemoteVaultSummaryResponse, StoredRemoteVaultKeySecret } from "./types";
 
 function bootstrapClient(createdWrapper: Awaited<ReturnType<typeof createPasswordWrappedRemoteVaultKey>>) {
   return {
@@ -74,6 +70,25 @@ describe("RemoteVaultManager bootstrap", () => {
     expect(manager.getRemoteVaultStatus()).toEqual({ state: "loaded", label: "Remote" });
   });
 
+  it("does not announce a connection if the host clears the session during refresh", async () => {
+    const wrapper = await createPasswordWrappedRemoteVaultKey("vault-password", {
+      kdfOverrides: { memoryKiB: 8, iterations: 1, parallelism: 1 },
+    });
+    const refreshUi = vi.fn();
+    const notify = vi.fn();
+    const manager = createManager({
+      refreshUi,
+      notify,
+      remoteVaultClient: bootstrapClient(wrapper),
+    });
+    refreshUi.mockImplementationOnce(() => manager.clearSession());
+
+    await expect(
+      manager.bootstrapRemoteVault({ vaultId: "vault-remote", password: "vault-password" }),
+    ).rejects.toThrow("Vault session is not loaded.");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it("does not persist or activate a key when host safety changes during bootstrap", async () => {
     const savedVaults: Array<StoredRemoteVaultKeySecret | null> = [];
     const refreshUi = vi.fn();
@@ -115,7 +130,7 @@ describe("RemoteVaultManager bootstrap", () => {
 
     await expect(
       manager.bootstrapRemoteVault({ vaultId: "vault-remote", password: "wrong-password" }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("Unable to unlock vault. Check the password and try again.");
     expect(savedVaults).toEqual([]);
   });
 });

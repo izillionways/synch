@@ -3,16 +3,21 @@ import { env } from "cloudflare:workers";
 import { expect } from "vitest";
 
 import type { SyncCoordinator } from "../../../src/index";
+import type { CommitMutationPayload } from "../../../src/server/modules/sync";
 import type {
-	CommitMutationPayload,
 	ListDeletedEntriesMessage,
 	ListEntryStatesMessage,
 	ListEntryVersionsMessage,
 	PurgeDeletedEntriesMessage,
 	RestoreEntryVersionMessage,
-	SocketSession,
-} from "../../../src/server/features/sync-coordinator/application/dto/types";
-import { apiRequest, initializeCoordinatorState, issueSyncToken, signUpAndCreateVault } from "../../helpers/api";
+} from "../../../src/server/modules/sync/websocket/requests";
+import type { SocketSession } from "../../../src/server/engine";
+import {
+	apiRequest,
+	initializeCoordinatorState,
+	issueSyncToken,
+	signUpAndCreateVault,
+} from "../../helpers/api";
 
 export async function createSyncSession(localVaultId: string) {
 	const primary = await signUpAndCreateVault();

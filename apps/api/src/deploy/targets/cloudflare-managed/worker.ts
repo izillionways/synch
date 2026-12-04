@@ -1,6 +1,6 @@
 import type { ManagedEnv } from "./config";
 import { createApiApplication } from "../../../server/composition/api";
-import { readPolarProductIdsByPlanId } from "../../../server/features/billing/adapters/outbound/product-ids";
+import { readPolarProductIdsByPlanId } from "../../../server/modules/billing/managed";
 import { managedAuth, managedBilling, managedPolicy } from "../../editions/managed";
 import { parseBooleanBinding } from "../../runtimes/cloudflare/config";
 import { cloudflareHttp, workerFetch } from "../../runtimes/cloudflare/http";
@@ -21,7 +21,7 @@ export function createManagedApp(env: ManagedEnv, request: Request) {
 	const productIdsByPlanId = readPolarProductIdsByPlanId(env);
 	const policyReader = managedPolicy(deps.db, productIdsByPlanId);
 	if (!env.VAULT_PURGE_QUEUE) throw new Error("VAULT_PURGE_QUEUE binding is required");
-	const billing = managedBilling(deps.db, policyReader, {
+	const billing = managedBilling(deps.db, {
 		productIdsByPlanId,
 		accessToken: env.POLAR_ACCESS_TOKEN,
 		webhookSecret: env.POLAR_WEBHOOK_SECRET,

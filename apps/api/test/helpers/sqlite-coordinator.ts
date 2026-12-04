@@ -2,15 +2,15 @@ import type Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { SqliteCoordinatorUnitOfWork } from "../../src/server/features/sync-coordinator/adapters/outbound/sqlite/unit-of-work";
+import { SqliteCoordinatorUnitOfWork } from "../../src/server/engine/storage/sqlite/unit-of-work";
 
-import type {
-	SocketSession,
-	VaultStateLimits,
-} from "../../src/server/features/sync-coordinator/application/dto/types";
-import { MutationService } from "../../src/server/features/sync-coordinator/application/services/mutation-service";
-import { CoordinatorHealthStore } from "../../src/server/features/sync-coordinator/adapters/outbound/sqlite/health-store";
-import { openExclusiveSqliteConnection, SqliteCoordinatorStorageHandle } from "../../src/deploy/runtimes/node/storage-handle";
+import type { SocketSession, VaultStateLimits } from "../../src/server/engine";
+import { createCommit } from "../../src/server/engine/entries/commit";
+import { CoordinatorHealthStore } from "../../src/server/engine/storage/sqlite/health-store";
+import {
+	openExclusiveSqliteConnection,
+	SqliteCoordinatorStorageHandle,
+} from "../../src/deploy/runtimes/node/storage-handle";
 import { SqliteCoordinatorStorage } from "../../src/deploy/runtimes/node/storage-lifecycle";
 
 export const DEFAULT_TEST_LIMITS: VaultStateLimits = {
@@ -52,23 +52,13 @@ export async function createSqliteCoordinator(
 		connections,
 	} = unitOfWork.stores;
 	cursorStore.ensureVaultState(vaultId, limits);
-	const mutationService = new MutationService(
+	const commit = createCommit({
 		unitOfWork,
-		{ scheduleNext: async () => null },
-		cursorStore,
-		{
-			exists: async () => true,
-			delete: async () => {},
-			deleteMany: async () => ({ failedKeys: [] }),
-			deleteByPrefix: async () => {},
-		},
-		{
-			blobObjectKey: (id: string, blobId: string) => `${id}/${blobId}`,
-			blobObjectKeyPrefix: (id: string) => `${id}/`,
-		},
-		30 * 60 * 1000,
-		{ scheduleSummaryFlush: async () => {} },
-	);
+		blobExists: async () => true,
+		blobGracePeriodMs: 30 * 60 * 1000,
+		scheduleGc: async () => null,
+		scheduleSummaryFlush: async () => {},
+	});
 
 	return {
 		vaultId,
@@ -81,7 +71,7 @@ export async function createSqliteCoordinator(
 		connections,
 		entryStore,
 		historyStore,
-		mutationService,
+		commitEntries: commit,
 		unitOfWork,
 		healthStore: new CoordinatorHealthStore(handle, { count: () => 0 }),
 	};

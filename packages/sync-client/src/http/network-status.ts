@@ -15,9 +15,13 @@ const OFFLINE_ERROR_MARKERS = [
 ];
 
 export function isBrowserOffline(): boolean {
+  const host: object = globalThis;
+  const navigator = "navigator" in host ? host.navigator : undefined;
   return (
-    typeof globalThis.navigator !== "undefined" &&
-    globalThis.navigator.onLine === false
+    typeof navigator === "object" &&
+    navigator !== null &&
+    "onLine" in navigator &&
+    navigator.onLine === false
   );
 }
 
@@ -33,14 +37,7 @@ export function isOfflineLikeError(
     return true;
   }
 
-  const message = getErrorText(error).toLowerCase();
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+  const message = text.toLowerCase();
   return OFFLINE_ERROR_MARKERS.some((marker) => message.includes(marker));
-}
-
-function getErrorText(error: unknown): string {
-  if (error instanceof Error) {
-    return `${error.name} ${error.message}`;
-  }
-
-  return String(error);
 }

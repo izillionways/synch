@@ -1,17 +1,20 @@
-import { formatLogError } from "../../../server/platform/logging";
-import type { VerifiedVaultAccess } from "../../../server/features/sync-coordinator/application/services/sync-access-service";
 import type Database from "better-sqlite3";
+import type { VerifiedVaultAccess } from "../../../server/engine";
+import { formatLogError } from "../../../server/platform/logging";
 
-import { createCoordinatorApplication, type CoordinatorApplicationConfig } from "../../../server/composition/coordinator";
+import {
+	createCoordinatorApplication,
+	type CoordinatorApplicationConfig,
+} from "../../../server/composition/coordinator";
 import type { AppDb } from "../../../server/db/client";
-import type { BlobObjectStorage } from "../../../server/features/sync-blob-transfer/application/ports/outbound/blob-object-storage";
+import type { ClientControlMessage } from "../../../server/modules/sync";
+import type { SocketSession } from "../../../server/engine";
+import type { BlobObjectStorage } from "../../../server/modules/sync";
 import { NodeMaintenanceScheduler } from "./node-maintenance-scheduler";
 import { NodeSocketGateway } from "./node-service";
 import { SqliteCoordinatorStorageHandle } from "./storage-handle";
 import { SqliteCoordinatorStorage } from "./storage-lifecycle";
 import { VaultLockRegistry } from "./vault-lock";
-import type { ClientControlMessage } from "../../../server/features/sync-coordinator/application/dto/protocol";
-import type { SocketSession } from "../../../server/features/sync-coordinator/application/dto/types";
 
 const ALARM_FAILURE_RETRY_MS = 30 * 1000;
 
@@ -118,14 +121,14 @@ export function createNodeCoordinatorRuntime(
 		socketConnectionService: {
 			// No await/lock queue between this local check and native socket acceptance.
 			assertSessionAccess: (session: SocketSession) =>
-				application.socketConnectionService.assertSessionAccess(session),
+				application.services.assertSessionAccess(session),
 			prepareSocketSession: (token: string | null, id: string) =>
 				vaultLock.run(vaultId, () =>
-					application.socketConnectionService.prepareSocketSession(token, id),
+					application.services.prepareSocketSession(token, id),
 				),
 			completeSocketOpen: () =>
 				vaultLock.run(vaultId, () =>
-					application.socketConnectionService.completeSocketOpen(),
+					application.services.completeSocketOpen(),
 				),
 		},
 		socketGateway: socketService,
