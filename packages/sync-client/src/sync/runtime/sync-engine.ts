@@ -5,7 +5,6 @@ import type {
   SyncEntryVersionPreview,
   SyncEntryVersionsPage,
 } from "../history/contracts";
-import { reapplyAllowedRemoteVaultConfig } from "../local/config/reapply";
 import type { ReconcileOnceResult } from "../local/reconcile/reconcile";
 import { listBlockedSyncFiles, type SyncBlockedSyncFile } from "../push/selection/file-size-blocked";
 import type { PresenceSelection } from "../remote/presence";
@@ -135,6 +134,7 @@ export class SyncEngine {
       onFileQueued: (event) => {
         this.deps.diagnostics.record({
           type: "local_file_queued",
+          source: "event",
           ...event,
         });
       },
@@ -207,19 +207,7 @@ export class SyncEngine {
   }
 
   async reapplyAllowedRemoteVaultConfig(): Promise<number> {
-    return await this.runtime.local.run(async () => {
-      return await reapplyAllowedRemoteVaultConfig({
-        store: this.requireStore(),
-        rules: this.deps.getVaultConfigSyncRules(),
-        configDir: this.deps.getConfigDir(),
-        vaultWriter: this.runtime.vaultAdapter,
-        eventGate: this.runtime.eventGate,
-        blobClient: this.runtime.blobs,
-        getSyncToken: () => this.deps.getSyncToken(),
-        getRemoteVaultKey: () => this.deps.getRemoteVaultKey(),
-        contentRuntime: this.runtime.content,
-      });
-    });
+    return await this.runtime.reapplyConfig();
   }
 
   async refreshSyncProgress(): Promise<void> {

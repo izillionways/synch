@@ -1,3 +1,4 @@
+import { hostTimers } from "../../../platform/timers";
 import { remoteVaultUnavailableFromWebSocketClose } from "../../../remote-vault/unavailable";
 import { isPresenceSelection, type PresenceSelection } from "../presence";
 import { isSyncPausedClose } from "../sync-pause";
@@ -12,6 +13,9 @@ import type {
 } from "./protocol";
 import { expectReply, SyncRealtimeConnectionError, SyncRealtimeError } from "./protocol";
 
+// Cloudflare matches the entire JSON frame. Older servers echo this ID normally.
+const HEARTBEAT = { type: "heartbeat", requestId: "heartbeat" } as const;
+
 type SocketRequest =
   | { type: "hello"; lastKnownCursor: number }
   | { type: "commit_mutations"; mutations: CommitMutationPayload[] }
@@ -21,7 +25,7 @@ type SocketRequest =
   | ({ type: "restore_entry_version" } & RestoreEntryVersionPayload)
   | { type: "restore_entry_versions"; restores: RestoreEntryVersionPayload[] }
   | { type: "purge_deleted_entries"; entries: PurgeDeletedEntryPayload[] }
-  | { type: "detach_local_vault" | "heartbeat" };
+  | { type: "detach_local_vault" };
 
 type SubscriptionMessage =
   | { type: "watch_storage_status" | "unwatch_storage_status" | "unwatch_presence" | "presence_clear" }
@@ -31,12 +35,12 @@ type SubscriptionMessage =
 type PendingRequest = {
   resolve(message: ServerMessage): void;
   reject(error: Error): void;
-  timeout: ReturnType<typeof globalThis.setTimeout> | null;
+  timeout: ReturnType<typeof setTimeout> | null;
 };
 
 export class SyncRealtimeSocketSession {
   private readonly pendingRequests = new Map<string, PendingRequest>();
-  private heartbeatTimer: ReturnType<typeof globalThis.setInterval> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
   private receivedSessionError = false;
   private nextRequestId = 0;
@@ -56,17 +60,21 @@ export class SyncRealtimeSocketSession {
       return;
     }
 
-    this.heartbeatTimer = globalThis.setInterval(() => {
+    this.heartbeatTimer = hostTimers().setInterval(() => {
       void this.sendHeartbeat();
     }, this.options.heartbeatIntervalMs);
   }
 
-  request(
-    message: SocketRequest,
-    timeoutMs = this.options.requestTimeoutMs,
-    reportConnectionError = false,
+  request(message: SocketRequest): Promise<ServerMessage> {
+    return this.sendRequest({ ...message, requestId: `sync-request-${++this.nextRequestId}` });
+  }
+
+  private sendRequest(
+    message: (SocketRequest & { requestId: string }) | typeof HEARTBEAT,
   ): Promise<ServerMessage> {
-    const requestId = `sync-request-${++this.nextRequestId}`;
+    const { requestId } = message;
+    const reportConnectionError = message.type === "heartbeat";
+    const timeoutMs = message.type === "heartbeat" ? this.options.heartbeatTimeoutMs : this.options.requestTimeoutMs;
     return new Promise<ServerMessage>((resolve, reject) => {
       if (this.closed) {
         reject(new SyncRealtimeConnectionError("sync websocket is not connected"));
@@ -75,7 +83,7 @@ export class SyncRealtimeSocketSession {
 
       const timeout =
         timeoutMs > 0
-          ? globalThis.setTimeout(() => {
+          ? hostTimers().setTimeout(() => {
               if (!this.pendingRequests.has(requestId)) {
                 return;
               }
@@ -88,7 +96,7 @@ export class SyncRealtimeSocketSession {
           : null;
       this.pendingRequests.set(requestId, { resolve, reject, timeout });
       try {
-        this.socket.send(JSON.stringify({ ...message, requestId }));
+        this.socket.send(JSON.stringify(message));
       } catch (error) {
         this.failConnection(
           new SyncRealtimeConnectionError(toErrorMessage(error), {
@@ -129,7 +137,7 @@ export class SyncRealtimeSocketSession {
     "sync websocket closed before the request completed",
   )): void {
     this.closed = true;
-    if (this.heartbeatTimer) globalThis.clearInterval(this.heartbeatTimer);
+    if (this.heartbeatTimer) hostTimers().clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
     this.socket.removeEventListener("message", this.handleMessage as EventListener);
     this.socket.removeEventListener("error", this.handleError);
@@ -241,14 +249,10 @@ export class SyncRealtimeSocketSession {
   };
 
   private async sendHeartbeat(): Promise<void> {
+    // A slow reply must keep its original timeout even if another tick fires.
+    if (this.pendingRequests.has(HEARTBEAT.requestId)) return;
     try {
-      const message = await this.request(
-        {
-          type: "heartbeat",
-        },
-        this.options.heartbeatTimeoutMs,
-        true,
-      );
+      const message = await this.sendRequest(HEARTBEAT);
       expectReply(message, "heartbeat_ack", "heartbeat");
     } catch (error) {
       if (!this.closed) {
@@ -284,7 +288,7 @@ export class SyncRealtimeSocketSession {
 
   private clearPendingTimeout(request: PendingRequest): void {
     if (request.timeout) {
-      globalThis.clearTimeout(request.timeout);
+      hostTimers().clearTimeout(request.timeout);
     }
   }
 }
