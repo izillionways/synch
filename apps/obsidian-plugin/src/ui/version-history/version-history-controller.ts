@@ -1,4 +1,4 @@
-import { shouldSyncPath, type SyncFileRules } from "@synch/sync-engine/rules";
+import { shouldSyncPath, type SyncFileRules } from "@synch/sync-runtime/rules";
 import { t } from "../../i18n";
 import { TFile, type Plugin, type WorkspaceLeaf } from "obsidian";
 
@@ -20,8 +20,7 @@ import {
   type HistoryRequestSource,
   type VersionHistoryViewState,
 } from "./version-history-view";
-import type { EntryVersion } from "@synch/sync-client/remote";
-import type { SyncDeletedEntry } from "@synch/sync-client/runtime";
+import type { EntryVersion, SyncDeletedEntry } from "@synch/sync-runtime";
 import type { VersionHistorySyncPort } from "./sync-port";
 
 export interface SynchVersionHistoryControllerDeps {

@@ -1,9 +1,10 @@
-import { testSyncStore } from "@synch/sync-client/testing/contracts";
+import { applyAcceptedPushBatch } from "@synch/sync-runtime/testing/engine";
+import { testSyncStore } from "@synch/sync-runtime/testing/contracts";
 import Dexie from "dexie/dist/dexie.mjs";
 import { getOrCreateLocalVaultId } from "./dexie-store/local-vault";
-import { decryptSyncMetadata, encryptSyncMetadata } from "@synch/sync-client/core";
-import type { PendingMutationRow, SyncEntryRow, TextMergeIntent } from "@synch/sync-client/store";
-import { createEmptyEntryRecord } from "@synch/sync-client/store/entry-record";
+import { decryptSyncMetadata, encryptSyncMetadata } from "@synch/sync-runtime/core";
+import type { PendingMutationRow, SyncEntryRow, TextMergeIntent } from "@synch/sync-runtime/store";
+import { createEmptyEntryRecord } from "@synch/sync-runtime/store/entry-record";
 import { SyncDexieDatabase, syncStoreDbName, METADATA_ID } from "./dexie-store/database";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
@@ -575,11 +576,11 @@ describe("DexieSyncStore", () => {
       updatedAt: 20, localMtime: null, localSize: null,
     });
     const before = await store.getEntryStateById("note");
-    await store.applyAcceptedPushBatch([{
+    await applyAcceptedPushBatch(store, [{
       mutation: { ...pending, mutationId: "earlier-edit", baseRevision: 2, blobId: "accepted", hash: "accepted-hash" },
       metadata: { path, hash: "accepted-hash" }, acceptedRevision: 3,
       remoteBlobId: "accepted", localHash: "accepted-hash", acceptedAt: 15,
-    }], { remoteVaultKey: key });
+    }], key);
     const after = await store.getEntryStateById("note");
     expect(after?.local).toEqual(before?.local);
     expect(after?.dirty).toMatchObject({ mutationId: "newer-edit", baseRevision: remoteRevision, hash: "new-hash" });

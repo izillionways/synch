@@ -6,7 +6,7 @@ import {
   shouldSyncPath,
   isNeverSyncReservedPath,
   isForbiddenVaultPath,
-} from "@synch/sync-engine/rules";
+} from "@synch/sync-runtime/rules";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -15,7 +15,7 @@ import path from "node:path";
 import type {
   SyncVaultAdapter,
   SyncVaultFile,
-} from "@synch/sync-client/vault";
+} from "@synch/sync-runtime/vault";
 import { ConditionalTextWriter } from "./conditional-text-write";
 import { VaultPathResolver } from "./vault-path";
 import { isMissingPathError } from "./filesystem-errors";

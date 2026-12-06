@@ -1,18 +1,17 @@
-import { SyncEngine } from "@synch/sync-engine";
-import { DEFAULT_SYNC_FILE_RULES } from "@synch/sync-engine/rules";
-import { SyncPullService } from "@synch/sync-client/testing/engine";
+import { DEFAULT_SYNC_FILE_RULES } from "@synch/sync-runtime/rules";
+import { SyncPullService } from "@synch/sync-runtime/testing/engine";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { SyncContentRuntime } from "@synch/sync-client/core";
+import { SyncContentRuntime } from "@synch/sync-runtime/core";
 import { NodeSyncVaultAdapter } from "./vault-adapter";
 import { SqliteSyncStore } from "./sqlite-store";
 import {
   createBlobClient, createCommit, createRealtimeSession, createToken, encryptRemoteMetadata,
   encryptTestBlob, hashText, TEST_VAULT_KEY,
-} from "@synch/sync-client/testing/scenarios";
+} from "@synch/sync-runtime/testing/scenarios";
 
 let vaultPath: string;
 let note: string;
@@ -170,7 +169,6 @@ it.each(["editor save", "restart", "watch retry", "unsupported volume"])("finish
   const blobs: Record<string, Uint8Array> = {};
   function createService() {
     return new SyncPullService({
-      engine: new SyncEngine(),
       contentRuntime: runtime, getSyncStore: () => store, getRemoteVaultKey: () => TEST_VAULT_KEY,
       getSyncToken: async () => createToken(), vaultAdapter: adapter, blobClient: createBlobClient({ blobs }),
     });

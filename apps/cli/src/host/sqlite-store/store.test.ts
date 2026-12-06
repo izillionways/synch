@@ -1,17 +1,18 @@
-import { testSyncStore } from "@synch/sync-client/testing/contracts";
+import { applyAcceptedPushBatch } from "@synch/sync-runtime/testing/engine";
+import { testSyncStore } from "@synch/sync-runtime/testing/contracts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { InMemorySyncStore } from "@synch/sync-client/testing";
-import { encryptSyncMetadata } from "@synch/sync-client/core";
+import { InMemorySyncStore } from "@synch/sync-runtime/testing";
+import { encryptSyncMetadata } from "@synch/sync-runtime/core";
 import type {
   AcceptedPushMutationRow,
   PendingMutationRow,
   TextMergeIntent,
   SyncStore,
-} from "@synch/sync-client/store";
+} from "@synch/sync-runtime/store";
 import { SqliteSyncStore } from "./store";
 
 let tempDir: string;
@@ -393,7 +394,7 @@ describe("SqliteSyncStore parity with InMemorySyncStore", () => {
       await target.markEntryDirty(acceptedMutation);
       // Local file changed again while the push was in flight.
       await target.replaceDirtyEntry(replacedMutation);
-      await target.applyAcceptedPushBatch(accepted, { remoteVaultKey });
+      await applyAcceptedPushBatch(target, accepted, remoteVaultKey);
     }
 
     const sqliteState = await store.getEntryStateById("e1");

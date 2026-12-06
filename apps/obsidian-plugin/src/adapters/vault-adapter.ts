@@ -1,4 +1,4 @@
-import { type SyncFileRules, isForbiddenVaultPath } from "@synch/sync-engine/rules";
+import { type SyncFileRules, isForbiddenVaultPath } from "@synch/sync-runtime/rules";
 import type { Plugin, TAbstractFile, TFile } from "obsidian";
 
 import { toArrayBuffer } from "@synch/vault-crypto";
@@ -6,7 +6,7 @@ import { toArrayBuffer } from "@synch/vault-crypto";
 import type {
   SyncVaultAdapter,
   SyncVaultFile,
-} from "@synch/sync-client/vault";
+} from "@synch/sync-runtime/vault";
 import { asSyncableFile, isSyncableVaultPath } from "./vault-files";
 
 export class ObsidianSyncVaultAdapter implements SyncVaultAdapter {

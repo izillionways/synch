@@ -1,11 +1,11 @@
-import { DEFAULT_SYNC_FILE_RULES, type SyncFileRules } from "@synch/sync-engine/rules";
+import { DEFAULT_SYNC_FILE_RULES, type SyncFileRules } from "@synch/sync-runtime/rules";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { writeVaultBytes } from "@synch/sync-client/vault";
+import { writeVaultBytes } from "@synch/sync-runtime/vault";
 import { NodeSyncVaultAdapter } from "./vault-adapter";
 
 let vaultPath: string;

@@ -193,7 +193,7 @@ Whole encrypted requests and responses still scale with file size.
 
 Use the [memory benchmark suite](../benchmarks/sync/README.md) for repeatable
 Node comparisons. It verifies the receiving vault and records scan and transfer
-memory separately. See the [native file tests](../packages/sync-client/src/sync/content/native-files.test.ts)
+memory separately. See the [native file tests](../packages/sync-runtime/src/content/native-files.test.ts)
 for buffer reuse, replacement detection and WebCrypto compatibility.
 
 For release testing, use a disposable vault with synthetic attachments and
@@ -211,5 +211,4 @@ at 33 MiB and consistent exits at 40 MiB. Repeat each size on both affected
 devices if available. After an interrupted download, restart Obsidian and
 verify that sync completes and the file hash matches.
 
-See also [content processing](sync-content-processing.md) and the
-[sync format](sync-format.md).
+See also [content processing](sync-content-processing.md).
