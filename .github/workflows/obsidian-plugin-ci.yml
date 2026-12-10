@@ -5,11 +5,19 @@ on:
   pull_request:
     paths:
       - "apps/obsidian-plugin/**"
+      - "scripts/check-sync-bundle.mjs"
       - "packages/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/build-sync-wasm.mjs"
+      - ".github/actions/setup-sync-wasm/**"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - "tsconfig.base.json"
+      - ".oxlintrc.json"
       - "eslint.config.mjs"
       - "manifest.json"
       - "versions.json"
@@ -28,11 +36,19 @@ on:
       - main
     paths:
       - "apps/obsidian-plugin/**"
+      - "scripts/check-sync-bundle.mjs"
       - "packages/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/build-sync-wasm.mjs"
+      - ".github/actions/setup-sync-wasm/**"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - "tsconfig.base.json"
+      - ".oxlintrc.json"
       - "eslint.config.mjs"
       - "manifest.json"
       - "versions.json"
@@ -61,15 +77,14 @@ jobs:
           fetch-depth: 0
 
       - uses: pnpm/action-setup@v6
-        with:
-          version: 10.33.0
 
       - id: affected
         uses: ./.github/actions/detect-affected
         with:
           package-dir: apps/obsidian-plugin
           full-run-paths: >-
-            eslint.config.mjs manifest.json versions.json scripts/obsidian-release
+            crates Cargo.toml Cargo.lock rust-toolchain.toml scripts/build-sync-wasm.mjs .github/actions/setup-sync-wasm
+            .oxlintrc.json eslint.config.mjs manifest.json versions.json scripts/obsidian-release scripts/check-sync-bundle.mjs
             .github/scripts/*obsidian-release* .github/workflows/release-obsidian-plugin.yml
             .github/workflows/obsidian-plugin-ci.yml .github/actions/detect-affected/action.yml
             README.md CONTRIBUTING.md LICENSE docs/i18n .github/assets
@@ -83,7 +98,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
         if: steps.affected.outputs.affected == 'true'
 
-      - run: pnpm -C apps/obsidian-plugin lint
+      - uses: ./.github/actions/setup-sync-wasm
+        if: steps.affected.outputs.affected == 'true'
+      - run: node scripts/build-sync-wasm.mjs
+        if: steps.affected.outputs.affected == 'true'
+
+      - run: pnpm lint:obsidian
         if: steps.affected.outputs.affected == 'true'
 
       - name: Typecheck affected packages
@@ -91,17 +111,19 @@ jobs:
         env:
           # Empty when root manifests changed, so every package runs.
           SINCE_FILTER: ${{ steps.affected.outputs.since-filter }}
-        run: pnpm -r --if-present $SINCE_FILTER --filter '!@synch/api' --filter '!@synch/cli' run typecheck
+        run: pnpm -r --if-present ${SINCE_FILTER:+"$SINCE_FILTER"} --filter '!@synch/api' --filter '!@synch/cli' run typecheck
 
       - name: Test affected packages
         if: steps.affected.outputs.affected == 'true'
         env:
           SINCE_FILTER: ${{ steps.affected.outputs.since-filter }}
-        run: pnpm -r --if-present $SINCE_FILTER --filter '!@synch/api' --filter '!@synch/cli' run test -- --run
+        run: pnpm -r --if-present ${SINCE_FILTER:+"$SINCE_FILTER"} --filter '!@synch/api' --filter '!@synch/cli' run test --run
 
       - name: Build without local environment configuration
         if: steps.affected.outputs.affected == 'true'
-        run: pnpm -C apps/obsidian-plugin build
+        run: |
+          pnpm -C apps/obsidian-plugin build
+          node scripts/check-sync-bundle.mjs apps/obsidian-plugin/dist/main.js
 
       - name: Check whether the release needs a rehearsal
         id: rehearsal
@@ -118,7 +140,7 @@ jobs:
           # Compare committed trees, including both sides of renames.
           changes=$(git diff --name-only --no-renames "$BASE" HEAD -- \
             package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json \
-            manifest.json versions.json scripts/obsidian-release \
+            .oxlintrc.json eslint.config.mjs manifest.json versions.json scripts/obsidian-release \
             '.github/scripts/*obsidian-release*' \
             .github/workflows/{obsidian-plugin-ci,release-obsidian-plugin}.yml \
             .github/actions/detect-affected/action.yml \

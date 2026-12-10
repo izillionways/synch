@@ -46,14 +46,13 @@ jobs:
           fetch-depth: 0
 
       - uses: pnpm/action-setup@v6
-        with:
-          version: 10.33.0
 
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: pnpm
 
+      - uses: ./.github/actions/setup-sync-wasm
       - name: Verify the release and push main, release/obsidian and the version tag together
         id: release
         env:

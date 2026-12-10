@@ -47,13 +47,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: pnpm/action-setup@v6
-        with:
-          version: 10.33.0
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-sync-wasm
+      - run: node scripts/build-sync-wasm.mjs
       - name: Compare base and candidate with identical measurement definitions
         run: >-
           pnpm bench:sync:compare --

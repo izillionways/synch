@@ -90,8 +90,9 @@ async function signIn(request: Awaited<ReturnType<typeof fixture>>["request"], e
 it.each(["get-access-token", "refresh-token", "account-info"])("keeps Google %s independent of failed OIDC discovery", async (endpoint) => {
 	const { idp, request } = await fixture();
 	const fetchMock = vi.fn<typeof fetch>(async (input) => {
-		if (String(input) === idp.discoveryUrl) throw new TypeError("OIDC down");
-		expect(String(input)).toBe("https://oauth2.googleapis.com/token");
+		const url = input instanceof Request ? input.url : input.toString();
+		if (url === idp.discoveryUrl) throw new TypeError("OIDC down");
+		expect(url).toBe("https://oauth2.googleapis.com/token");
 		return Response.json({ access_token: "refreshed-google-token", expires_in: 3600, token_type: "Bearer" });
 	});
 	vi.stubGlobal("fetch", fetchMock);
@@ -134,10 +135,22 @@ it("resolves only the authenticated user's OIDC accounts, including bearer sessi
 	expect((await request("get-access-token", { useAccountCookie: true }, cookie)).status).toBe(400);
 	expect(fetchMock).not.toHaveBeenCalled();
 	const token = (await client.execute("SELECT token FROM session WHERE user_id = (SELECT user_id FROM account WHERE id = ?)", [accountId])).rows[0]!.token;
+	if (typeof token !== "string") throw new Error("Expected a session token");
 	const response = await auth.authHttpHandler(new Request(`${baseURL}/v1/auth/get-access-token`, {
 		method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
 		body: JSON.stringify({ accountId }),
 	}));
 	expect(response.status).toBe(503);
 	expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+it("blocks OIDC until the provider key migration commits and retries on the next request", async () => {
+	await client.execute("DROP INDEX account_providerId_accountId_uidx");
+	const { idp, request } = await fixture();
+	const fetchMock = vi.fn(async () => Response.json(idp.discoveryDocument()));
+	vi.stubGlobal("fetch", fetchMock);
+	expect((await request("sign-in/social", { provider: "oidc" })).status).toBe(503);
+	expect(fetchMock).not.toHaveBeenCalled();
+	await client.execute("CREATE UNIQUE INDEX account_providerId_accountId_uidx ON account(provider_id, account_id)");
+	expect((await request("sign-in/social", { provider: "oidc" })).status).toBe(200);
 });

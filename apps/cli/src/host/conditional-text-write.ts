@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { getAvailableConflictCopyPath } from "@synch/sync-runtime/core";
+import { getAvailableConflictCopyPath } from "@synch/sync-runtime/vault";
 
 import { isMissingPathError } from "./filesystem-errors";
 import type { VaultPathResolver } from "./vault-path";
@@ -106,12 +106,13 @@ export class ConditionalTextWriter {
       if (installed) await fs.unlink(staged);
       return installed;
     } finally {
+      let cleaned = false;
       try {
         if (claimed) await this.releaseSource(operation, createdAt, relativePath, expectedHash, installed);
         await this.removeOperation(operation);
-      } catch (error) {
-        this.interrupted.add(operation);
-        throw error;
+        cleaned = true;
+      } finally {
+        if (!cleaned) this.interrupted.add(operation);
       }
     }
   }
