@@ -4,8 +4,8 @@ Fork：<https://github.com/izillionways/synch>。镜像：`zillionways/synch`。
 
 - 每小时第 23 分钟（UTC）查询 `hjinco/synch` 的最新正式版 Release，跳过草稿和预发布版。
 - 检测到新版本后，使用 Git 合并上游 `main` 到 fork，并通过仓库专用 SSH Deploy Key 推送，保留 fork 的自动化文件；冲突会使任务失败，不会强制覆盖。
-- 每次检查都会同步最新正式版的 Git Tag，并核对它与镜像使用的源码提交一致。标签冲突时停止，不强制覆盖；GitHub Release 页面及其插件附件不会复制到 fork。
-- 镜像始终从该 Release 标签对应的准确提交构建。即使 `main` 有尚未发布的提交，也不会混入版本镜像。
+- 每次检查都会同步最新正式版的 Git Tag，并核对它与上游标签的提交一致。标签冲突时停止，不强制覆盖；GitHub Release 页面及其插件附件不会复制到 fork。
+- 镜像始终从该 Release 对应的准确完整源码提交构建。旧版本直接使用标签提交；从 `0.6.0` 起，标签仅包含插件源码快照，改用快照中 `release-source.json` 的 `commit` 字段定位完整源码。元数据无效时停止，不回退到 `main`；发布记录和镜像 revision 标签保存实际构建提交。
 - 复用上游 `apps/api/Dockerfile`，构建 `linux/amd64` 和 `linux/arm64`，发布 `版本号` 和 `latest` 标签。
 - 发布前启动 amd64 容器并检查 `/health`；发布后查询镜像清单，成功后才记录版本。失败时下次检查会重试。
 - 没有新版本时不重复构建。每 30 天无提交时添加一次空提交，避免 GitHub 的 60 天无活动停用定时任务限制。
@@ -81,4 +81,4 @@ docker compose up -d
 node .github/scripts/dockerhub-release.mjs --test
 ```
 
-覆盖首次发布、同版本跳过、新版本、标签指向变化、镜像仓库变更、强制重建和非法输入。
+覆盖首次发布、同版本跳过、新版本、标签指向变化、镜像仓库变更、强制重建和非法输入；同时验证旧版完整源码标签、新版插件快照的原始提交解析及非法元数据拒绝。

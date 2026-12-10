@@ -75,10 +75,10 @@ jobs:
       - name: Sync upstream release tag
         env:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
-          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          RELEASE_TAG_SHA: ${{ steps.release.outputs.tag_sha }}
         run: |
           git fetch --no-tags https://github.com/hjinco/synch.git "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
-          test "$(git rev-parse "${RELEASE_TAG}^{commit}")" = "$RELEASE_SHA"
+          test "$(git rev-parse "${RELEASE_TAG}^{commit}")" = "$RELEASE_TAG_SHA"
           git push origin "refs/tags/$RELEASE_TAG"
 
   build:
@@ -87,7 +87,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Check out the exact upstream release
+      - name: Check out the release's original full source
         uses: actions/checkout@v6
         with:
           repository: hjinco/synch

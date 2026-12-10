@@ -10,7 +10,7 @@
 
 This repository is a fork of **[hjinco/synch](https://github.com/hjinco/synch)**, maintained to build the Synch server as Docker images and publish them to **[zillionways/synch on Docker Hub](https://hub.docker.com/r/zillionways/synch)**.
 
-**The upstream application code is unchanged.** This fork adds release monitoring, upstream synchronization, Docker build/publish workflows, publication records, and deployment documentation. Each image is built from the exact upstream stable Release commit using the upstream `apps/api/Dockerfile`.
+**The upstream application code is unchanged.** This fork adds release monitoring, upstream synchronization, Docker build/publish workflows, publication records, and deployment documentation. Each image uses the upstream `apps/api/Dockerfile` and the full-source commit associated with the stable Release. Older releases use the tag commit directly; since `0.6.0`, plugin-only release snapshots identify the original full-source commit in `release-source.json`.
 
 Synch and Synchrun are developed by **hjinco and the upstream contributors**. This repository maintains the image packaging and publishing automation. For application features, plugin releases, and functionality issues, see the [upstream project](https://github.com/hjinco/synch). These are community-built images and are not published by Obsidian.
 
@@ -109,7 +109,7 @@ For **QNAP Container Station**, reverse proxy examples, and full parameter descr
 
 本仓库 fork 自 **[hjinco/synch](https://github.com/hjinco/synch)**，用于将 Synch 服务端构建成 Docker 镜像，并发布到 **[Docker Hub：zillionways/synch](https://hub.docker.com/r/zillionways/synch)**。
 
-**未修改上游应用代码。** 本仓库新增的内容是版本监测、上游同步、Docker 镜像构建与发布工作流、发布记录和部署文档。镜像使用上游的 `apps/api/Dockerfile`，从上游正式 Release 对应的准确提交构建。
+**未修改上游应用代码。** 本仓库新增的内容是版本监测、上游同步、Docker 镜像构建与发布工作流、发布记录和部署文档。镜像使用上游的 `apps/api/Dockerfile`，从正式 Release 对应的完整源码提交构建。旧版本直接使用标签提交；从 `0.6.0` 起，版本标签仅含插件源码快照，通过其中的 `release-source.json` 定位原始完整源码提交。
 
 Synch 和 Synchrun 的功能由 **hjinco 及上游贡献者**开发，本仓库负责镜像打包和发布自动化。功能介绍、插件版本及使用中的功能问题，请参阅[上游项目](https://github.com/hjinco/synch)。这里提供的是社区构建镜像，并非 Obsidian 官方发布的镜像。
 

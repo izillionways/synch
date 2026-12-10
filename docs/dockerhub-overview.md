@@ -19,7 +19,7 @@
 | `latest` | The most recent upstream stable release successfully built by this repository |
 | A version, such as `0.4.7` | Built from the matching upstream Release; use this to pin a version |
 
-GitHub Actions checks for upstream stable releases every hour. When a new release appears, it syncs the source and Git tag, builds from that release's exact commit, and publishes the version tag and `latest` for both architectures after the startup check passes. Unchanged releases are not rebuilt. Scheduled runs may be delayed.
+GitHub Actions checks for upstream stable releases every hour. When a new release appears, it syncs the source and Git tag, builds from that release's original full-source commit, and publishes the version tag and `latest` for both architectures after the startup check passes. Since `0.6.0`, release tags contain plugin-only snapshots; `release-source.json` identifies the full source used for the server image. Unchanged releases are not rebuilt. Scheduled runs may be delayed.
 
 Running containers need to pull the new image and be recreated after publication; see "Updates and backups" below.
 
@@ -149,7 +149,7 @@ Before upgrading, stop the service, back up the entire `/data` directory and dep
 | `latest` | 本仓库最近成功构建的上游正式版本 |
 | 版本号，例如 `0.4.7` | 对应上游同名 Release 的源码，可用于固定版本 |
 
-GitHub Actions 每小时检查一次上游正式 Release，发现新版本后同步源码与 Git Tag，并从该版本的准确提交构建镜像。通过启动检查后发布两个架构的版本标签和 `latest`；没有新版本时不重复构建。调度可能延迟。
+GitHub Actions 每小时检查一次上游正式 Release，发现新版本后同步源码与 Git Tag，并从该版本的原始完整源码提交构建镜像。从 `0.6.0` 起，版本标签仅包含插件源码快照，通过 `release-source.json` 定位服务端镜像使用的完整源码。通过启动检查后发布两个架构的版本标签和 `latest`；没有新版本时不重复构建。调度可能延迟。
 
 镜像发布后，已运行的容器需要自行拉取新镜像并重建，见下方“更新与备份”。
 
