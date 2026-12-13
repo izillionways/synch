@@ -1,34 +1,28 @@
 //! Push operations receive their dependencies separately.
 //! Futures can borrow their adapter and run on a single-threaded Wasm executor.
-use super::acceptance::{Snapshot, Write};
+use super::acceptance::Write;
 use crate::Operation;
+use crate::store::StateRow;
 use serde::Serialize;
 
-pub struct Snapshots<E> {
-    pub expected: E,
-    pub rows: Vec<Option<Snapshot>>,
-}
-
-pub trait AcceptanceStore {
+pub(super) trait AcceptanceStore {
     type Error;
-    /// Exact rows or version tokens retained by the store for one conditional write.
-    type Evidence;
 
     fn read(
         &self,
         ids: &[&str],
-    ) -> impl Future<Output = Result<Snapshots<Self::Evidence>, Self::Error>>;
+    ) -> impl Future<Output = Result<Vec<Option<StateRow>>, Self::Error>>;
 
     /// Compare every snapshot and write all entries and their cached blobs atomically.
     /// Only a snapshot mismatch returns false.
     fn commit(
         &self,
-        expected: Self::Evidence,
+        expected: Vec<Option<StateRow>>,
         writes: Vec<Write>,
     ) -> impl Future<Output = Result<bool, Self::Error>>;
 }
 
-pub trait MetadataCrypto {
+pub(super) trait MetadataCrypto {
     type Error;
 
     fn rebind(
@@ -39,7 +33,6 @@ pub trait MetadataCrypto {
     ) -> impl Future<Output = Result<String, Self::Error>>;
 }
 
-pub(super) const MAX_SAFE_REVISION: u64 = (1 << 53) - 1;
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MetadataContext {
@@ -65,7 +58,7 @@ impl MetadataContext {
         blob_id: Option<&str>,
         revision: u64,
     ) -> Result<Self, &'static str> {
-        if revision >= MAX_SAFE_REVISION {
+        if revision >= crate::MAX_SAFE_INTEGER {
             return Err("Unsafe push metadata revision");
         }
         Ok(Self {

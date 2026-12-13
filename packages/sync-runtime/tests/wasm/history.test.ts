@@ -218,12 +218,12 @@ describe("History sessions", () => {
       },
     });
     const runtime = await createService(store, { session });
-    const rejected = expect(runtime.listDeletedEntries(null, 25)).rejects.toThrow("websocket closed");
+    const pending = runtime.listDeletedEntries(null, 25);
     await started.promise;
     runtime.stopAutoSync();
     expect(close).toHaveBeenCalledOnce();
     release.resolve();
-    await rejected;
+    await expect(pending).rejects.toThrow("websocket closed");
     expect(close).toHaveBeenCalledOnce();
   });
 });
@@ -237,7 +237,7 @@ async function createService(store: SyncStore, options: {
   await attachTestStore(syncRuntime, store);
   const session = options.session ?? testSession();
   session.listEntryStates = vi.fn(async () => ({
-    targetCursor: 0, totalEntries: 0, hasMore: false, nextAfter: null, entries: [],
+    targetCursor: 0, hasMore: false, nextAfter: null, entries: [],
   }));
   const open = vi.spyOn(SyncRealtimeClient.prototype, "openSession")
     .mockImplementation(options.open ?? (async () => session));

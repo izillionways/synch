@@ -89,7 +89,7 @@ pnpm install --frozen-lockfile
 pnpm build:wasm
 ```
 
-The CLI and plugin build and dev commands regenerate Wasm automatically.
+The plugin build and dev commands regenerate Wasm automatically. Build the native CLI with `pnpm build:cli` and run its tests with `cargo test --locked -p synch-cli -p sync-native`.
 Before running tests, type checks or benchmarks directly, run `pnpm build:wasm`
 after cloning, switching revisions or changing Rust. Restart a running dev
 server after Rust changes. API-only development does not require Rust.
@@ -167,10 +167,8 @@ confirm the production review uses the tagged source.
 
 ### Rehearse a release
 
-Obsidian Plugin CI rehearses releases when release scripts, workflows, version
-metadata, build settings, or dependency manifests and lockfiles change. Routine
-source, test, and documentation edits skip the rehearsal. To include it for a
-selected branch, run **Obsidian Plugin CI** manually in GitHub Actions.
+**Release Obsidian plugin** rehearses the selected commit alongside Sync E2E.
+Both checks must pass before the release job updates version metadata or pushes tags.
 
 Run `bash .github/scripts/test-obsidian-release.sh` to rehearse against a local
 Git remote. The rehearsal uses the committed source at `HEAD`.

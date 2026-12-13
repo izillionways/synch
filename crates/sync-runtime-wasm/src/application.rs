@@ -35,8 +35,8 @@ impl ApplicationHost<Socket> for Run {
     fn syncing(&self) -> Result<(), JsValue> {
         self.app.status("syncing")
     }
-    async fn scan_files_for_sync(&self) -> Result<sync_runtime::operations::ScanResult, JsValue> {
-        self.clone().reconcile()?.await
+    fn scan_io(&self) -> impl sync_runtime::operations::ScanHost<Error = JsValue> + '_ {
+        self.clone()
     }
     fn report(&self, event: Event<'_>) -> Result<(), JsValue> {
         self.app.record(&event)
@@ -88,10 +88,8 @@ impl SyncRuntime {
         if self.disposed() {
             return Ok(());
         }
-        self.engine.stop_auto_sync(
-            &self.run()?,
-            scope.and_then(|s| s.as_string()).as_deref() != Some("auto-sync"),
-        )
+        self.engine
+            .stop_auto_sync(&self.run()?, crate::scheduler::StopScope::stops_all(scope))
     }
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
     pub fn drain(&self) -> Promise {

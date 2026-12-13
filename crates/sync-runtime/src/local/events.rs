@@ -2,8 +2,8 @@ pub mod dispatch;
 mod gate;
 use super::*;
 use crate::Operation;
-use crate::mutation::{Edit, Update};
-use crate::store::{EntryRow, Op, Query, Reconcile};
+use crate::mutation::Edit;
+use crate::store::{EntryRow, Op, read};
 pub use gate::EventGate;
 use mutation::Pending;
 
@@ -15,23 +15,14 @@ enum Source {
 
 #[allow(async_fn_in_trait)]
 pub trait Events: Paths {
-    async fn query<T: serde::de::DeserializeOwned>(&self, query: Query) -> Result<T, Self::Error>;
+    async fn local_at(&self, path: &str) -> Result<Option<Row>, Self::Error>;
+    async fn query<Q: read::Read>(&self, query: Q) -> Result<Q::Output, Self::Error>;
     async fn commit(&self, op: Op) -> Result<(), Self::Error>;
 }
 
 async fn visible<E: Events>(io: &E, path: &str) -> Result<Option<String>, E::Error> {
-    let entry: Option<EntryRow> = io.query(Query::EntryAt(path.into())).await?;
+    let entry: Option<EntryRow> = io.query(read::EntryAt(path.into())).await?;
     Ok(entry.map(|row| row.entry_id))
-}
-
-pub(crate) fn reconcile_op<'a, E: Events>(
-    updates: impl IntoIterator<Item = &'a Update>,
-) -> Result<Op, E::Error> {
-    let rows = updates
-        .into_iter()
-        .map(|u| Reconcile::try_from(u).map_err(|_| E::invalid("Invalid sync update")))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Op::Reconcile(rows))
 }
 
 enum Recording {
@@ -53,15 +44,14 @@ pub(super) enum Event {
 }
 
 async fn deleted<E: Events>(io: &E, path: &str) -> Result<Option<Row>, E::Error> {
-    let pending: Vec<Pending> = io
-        .query(Query::Pending {
-            limit: None,
-            exclude: vec![],
-        })
-        .await?;
-    for pending in pending.into_iter().filter(|p| p.op == Operation::Delete) {
+    let pending = io.query(read::pending()).await?;
+    for pending in pending
+        .into_iter()
+        .map(Pending::from)
+        .filter(|p| p.op == Operation::Delete)
+    {
         if io.decrypt(&pending).await? == path {
-            return io.query(Query::Local(pending.entry_id)).await;
+            return io.query(read::local(pending.entry_id)).await;
         }
     }
     Ok(None)
@@ -75,17 +65,17 @@ async fn owner<E: Events>(
 ) -> Result<(Option<Row>, Source), E::Error> {
     if let Some(old) = old {
         // A scan can queue a deletion before the rename event arrives.
-        if let Some(row) = io.query(Query::LocalAt(old.into())).await? {
+        if let Some(row) = io.local_at(old).await? {
             return Ok((Some(row), Source::Rename));
         }
-        if let Some(row) = io.query::<Option<Row>>(Query::LocalAt(path.into())).await? {
+        if let Some(row) = io.local_at(path).await? {
             return Ok((Some(row), Source::Rename));
         }
         if let Some(row) = deleted(io, old).await? {
             return Ok((Some(row), Source::Rename));
         }
     }
-    let local = match io.query::<Option<Row>>(Query::LocalAt(path.into())).await? {
+    let local = match io.local_at(path).await? {
         Some(row) => Some(row),
         None => deleted(io, path).await?,
     };
@@ -113,23 +103,21 @@ async fn plan<E: Events>(io: &E, path: &str, event: Event) -> Result<Recording, 
     let (hash, stat, old, pull) = match event {
         Event::Delete { local_only } => {
             let id = if local_only {
-                io.query::<Option<Row>>(Query::LocalAt(path.into()))
-                    .await?
-                    .map(|r| r.entry_id)
+                io.local_at(path).await?.map(|r| r.entry_id)
             } else {
                 visible(io, path).await?
             };
             let Some(id) = id else {
                 return Ok(Recording::Ignore);
             };
-            let base: Option<Row> = io.query(Query::Remote(id.clone())).await?;
+            let base: Option<Row> = io.query(read::remote(id.clone())).await?.map(Into::into);
             if !server_backed(base.as_ref()) {
                 return Ok(Recording::Local(Op::Delete(id)));
             }
             let update = mutation::prepare(io, &id, path, base.as_ref(), Edit::Delete, None)
                 .await?
                 .into();
-            return Ok(Recording::Queue(reconcile_op::<E>([&update])?));
+            return Ok(Recording::Queue(Op::reconcile([&update])));
         }
         Event::Write {
             hash,
@@ -145,7 +133,7 @@ async fn plan<E: Events>(io: &E, path: &str, event: Event) -> Result<Recording, 
     };
     let (id, base) = match owner_id {
         Some(id) => {
-            let base: Option<Row> = io.query(Query::Remote(id.clone())).await?;
+            let base: Option<Row> = io.query(read::remote(id.clone())).await?.map(Into::into);
             (id, base)
         }
         None => (io.uuid()?, None),
@@ -156,7 +144,7 @@ async fn plan<E: Events>(io: &E, path: &str, event: Event) -> Result<Recording, 
         && row.hash.as_ref() == Some(&hash)
         && (!rename || row.path.as_deref() == Some(path))
         && io
-            .query::<Option<Pending>>(Query::Dirty(id.clone()))
+            .query(read::dirty(id.clone()))
             .await?
             .is_none_or(|p| p.op == Operation::Upsert && p.hash.as_ref() == Some(&hash))
     {
@@ -172,8 +160,9 @@ async fn plan<E: Events>(io: &E, path: &str, event: Event) -> Result<Recording, 
         target = spelling(
             io,
             remote,
-            io.query::<Option<Pending>>(Query::Dirty(id.clone()))
+            io.query(read::dirty(id.clone()))
                 .await?
+                .map(Into::into)
                 .as_ref(),
         )
         .await?;
@@ -195,7 +184,7 @@ async fn plan<E: Events>(io: &E, path: &str, event: Event) -> Result<Recording, 
     )
     .await?
     .into();
-    Ok(Recording::Queue(reconcile_op::<E>([&update])?))
+    Ok(Recording::Queue(Op::reconcile([&update])))
 }
 
 mod change;

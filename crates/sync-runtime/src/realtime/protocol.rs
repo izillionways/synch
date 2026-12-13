@@ -6,6 +6,7 @@ pub const CURSOR_AHEAD: &str = "cursor_ahead_of_server";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Hello,
+    Reauthenticate,
     States,
     Versions,
     Deleted,
@@ -45,18 +46,19 @@ impl Request {
         };
         match self {
             Hello => spec("hello", Wrap("lastKnownCursor"), "hello_ack", "hello", &[]),
+            Reauthenticate => spec(
+                "reauthenticate",
+                Wrap("token"),
+                "reauthenticated",
+                "reauthenticate",
+                &[],
+            ),
             States => spec(
                 "list_entry_states",
                 Fields(&["sinceCursor", "targetCursor", "after", "limit", "entryIds"]),
                 "entry_states_listed",
                 "list entry states",
-                &[
-                    "targetCursor",
-                    "totalEntries",
-                    "hasMore",
-                    "nextAfter",
-                    "entries",
-                ],
+                &["targetCursor", "hasMore", "nextAfter", "entries"],
             ),
             Versions => spec(
                 "list_entry_versions",
@@ -184,7 +186,7 @@ pub enum Subscription {
 pub fn presence_ids(ids: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     ids.iter()
-        .map(|s| s.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')))
+        .map(|s| crate::trim_js(s))
         .filter(|s| !s.is_empty() && seen.insert(*s))
         .take(100)
         .map(str::to_owned)

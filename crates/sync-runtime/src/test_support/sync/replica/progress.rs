@@ -13,7 +13,12 @@ impl Host<Rc<Vault>> for Reports {
     type Error = String;
     async fn counts(&self, vault: &Rc<Vault>) -> Result<store::Progress> {
         self.reads.set(self.reads.get() + 1);
-        let counts = store::query(vault.disk.tables(), Query::Progress).await?;
+        let counts = store::count(
+            store::read_checked(vault.disk.tables(), &[store::Lookup::All])
+                .await?
+                .iter()
+                .flatten(),
+        );
         self.gate.wait().await;
         if self.fail.get() {
             return Err("counts failed".into());
@@ -40,7 +45,7 @@ fn baseline() -> Snapshot {
 
 #[test]
 fn overlapping_transfers_hand_off_before_local_work_releases_vault_counts() {
-    let d = Device::new(Vault::default(), 0);
+    let d = Device::new(Vault::record_plans(vec![]), 0);
     let engine = &d.engine;
     let host = Reports::default();
     let gate = Gate::default();
@@ -86,7 +91,7 @@ fn overlapping_transfers_hand_off_before_local_work_releases_vault_counts() {
 
 #[test]
 fn reattachment_retires_transfer_reports_without_superseding_new_counts() {
-    let d = Device::new(Vault::default(), 0);
+    let d = Device::new(Vault::record_plans(vec![]), 0);
     let engine = &d.engine;
     let host = Reports::default();
     let gate = Gate::default();
@@ -113,7 +118,7 @@ fn reattachment_retires_transfer_reports_without_superseding_new_counts() {
 #[test]
 fn only_the_latest_idle_read_can_publish_or_return_a_count_error() {
     for reattach in [false, true] {
-        let d = Device::new(Vault::default(), 0);
+        let d = Device::new(Vault::record_plans(vec![]), 0);
         let host = Reports::default();
         host.gate.close();
         let mut old = Box::pin(d.engine.refresh_progress(&host));
@@ -139,7 +144,7 @@ fn only_the_latest_idle_read_can_publish_or_return_a_count_error() {
 
 #[test]
 fn dropping_suspended_work_releases_progress_without_reviving_a_stale_read() {
-    let d = Device::new(Vault::default(), 0);
+    let d = Device::new(Vault::record_plans(vec![]), 0);
     let host = Reports::default();
     host.gate.close();
     let mut old = Box::pin(d.engine.refresh_progress(&host));
@@ -161,7 +166,7 @@ fn dropping_suspended_work_releases_progress_without_reviving_a_stale_read() {
 
 #[test]
 fn reporting_failure_preserves_the_work_error_and_allows_retry() {
-    let d = Device::new(Vault::default(), 0);
+    let d = Device::new(Vault::record_plans(vec![]), 0);
     let host = Reports::default();
     host.fail.set(true);
     let result = d
@@ -184,7 +189,7 @@ fn reporting_failure_preserves_the_work_error_and_allows_retry() {
 
 #[test]
 fn retired_transfer_cannot_report_as_or_finish_the_new_transfer() {
-    let d = Device::new(Vault::default(), 0);
+    let d = Device::new(Vault::record_plans(vec![]), 0);
     let engine = &d.engine;
     let host = Reports::default();
     let gate = Gate::default();
@@ -232,8 +237,8 @@ fn counts_that_finish_after_shutdown_never_reach_the_application() {
     host.gate.close();
     let mut refresh = Box::pin(engine.refresh_progress(&host));
     assert!(refresh.as_mut().now_or_never().is_none());
-    let transfers =
-        crate::transfer::Driver::new(crate::test_support::transfers::Runtime::default());
+    let executor = sync_native::Executor::default();
+    let transfers = crate::transfer::Driver::new(executor.tasks(|| "closed", |_| false));
     engine
         .clone()
         .shutdown(device, transfers, async || Ok(()))

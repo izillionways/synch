@@ -1,0 +1,118 @@
+//! Byte admission is shared by transfers, hashing, recovery and optional caches.
+use std::collections::{HashMap, VecDeque};
+
+mod admission;
+use admission::Slot;
+use admission::{Lease, SharedBudget};
+mod shared;
+pub use shared::{ByteBudget, CiphertextCache, ContentReservation, ReadWindow};
+mod cache;
+use cache::Cache;
+use cache::CacheId;
+
+/// Memory held by an active content operation. If the handle is cloneable,
+/// releasing it invalidates every clone, including those held by suspended work.
+pub trait Reservation {
+    type Error;
+    /// Account for additional live bytes. Whole-file operations may outgrow
+    /// their estimate. Bounded operations must acquire capacity first.
+    fn retain(&self, bytes: f64) -> Result<(), Self::Error>;
+    fn release(&self);
+}
+
+pub fn budget(total: Option<f64>, mobile: bool) -> f64 {
+    let ceiling = if mobile { 128.0 } else { 512.0 } * 1024.0 * 1024.0;
+    match total.filter(|n| n.is_finite() && *n > 0.0) {
+        Some(total) => (total * if mobile { 0.1 } else { 0.2 })
+            .floor()
+            .clamp(1.0, ceiling),
+        None => ceiling,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    /// v2 reads a whole file. An oversized request runs alone, and an
+    /// underestimate can be charged even after the host allocated the bytes.
+    WholeFile,
+    /// A reader can stop before allocating its next buffer.
+    Bounded,
+}
+
+impl Policy {
+    fn count(self, bytes: f64) -> Result<f64, &'static str> {
+        if !bytes.is_finite() || bytes < 0.0 {
+            return Err("Byte reservations must be finite and non-negative.");
+        }
+        if self == Self::Bounded
+            && (bytes.fract() != 0.0 || bytes > sync_platform::MAX_SAFE_INTEGER as f64)
+        {
+            return Err("Bounded reservations require a safe integer byte count.");
+        }
+        Ok(bytes.floor())
+    }
+}
+
+/// Point-in-time accounting. Retained bytes are part of the active
+/// reservations. Cached ciphertext is counted separately and is evictable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemoryUsage {
+    pub reserved: f64,
+    pub retained: f64,
+    pub cached: f64,
+    pub pending: usize,
+}
+
+/// K identifies the scope in which V can be reused.
+/// Only active work may wait, and a nonempty queue never coexists with idle bytes.
+struct Budget<K, V> {
+    limit: f64,
+    policy: Policy,
+    reserved: f64,
+    retained: f64,
+    active: usize,
+    waiting: VecDeque<(f64, Slot)>,
+    caches: HashMap<CacheId, Cache<K, V>>,
+    next: u64,
+}
+
+impl<K: PartialEq, V> Budget<K, V> {
+    fn new(limit: f64, policy: Policy) -> Result<Self, &'static str> {
+        Ok(Self {
+            limit: policy.count(limit)?,
+            policy,
+            reserved: 0.0,
+            retained: 0.0,
+            active: 0,
+            waiting: VecDeque::new(),
+            caches: HashMap::new(),
+            next: 0,
+        })
+    }
+
+    fn validate_request(&self, bytes: f64) -> Result<f64, &'static str> {
+        let bytes = self.policy.count(bytes)?;
+        if self.policy == Policy::Bounded && bytes > self.limit {
+            return Err("Reservation exceeds the byte budget.");
+        }
+        Ok(bytes)
+    }
+
+    pub fn exclusive_size(&self) -> f64 {
+        self.limit + 1.0
+    }
+
+    pub fn reserved(&self) -> f64 {
+        self.reserved + self.cached_bytes()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.waiting.len()
+    }
+}
+
+#[cfg(test)]
+mod budget_tests;
+
+#[cfg(test)]
+mod bounded_tests;

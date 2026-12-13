@@ -2,11 +2,12 @@ use super::{
     payload::{Host, Payloads},
     *,
 };
+use crate::blob::WorkingBytes;
 use std::{cell::OnceCell, rc::Rc};
 
 /// Authorization precedes content access. A metadata-only pull need not open
 /// a cipher or allocate slots. Releasing a failed slot must never open either.
-pub struct PullContent<H: Host> {
+pub(crate) struct PullContent<H: Host> {
     vault: OnceCell<String>,
     payloads: OnceCell<Rc<Payloads<H>>>,
 }
@@ -28,7 +29,7 @@ impl<H: Host> PullContent<H> {
     }
 }
 
-pub trait ContentSource: PathFilter {
+pub(crate) trait ContentSource: PathFilter {
     type Host: Host<Error = Self::Error>;
     fn content_state(&self) -> &PullContent<Self::Host>;
     fn open_content(&self, vault: String) -> Result<Self::Host, Self::Error>;
@@ -48,8 +49,12 @@ pub trait ContentSource: PathFilter {
 }
 
 impl<S: ContentSource> PayloadIo for S {
-    async fn estimate(&self, sizes: &[u64], paths: &[String]) -> Result<f64, Self::Error> {
-        self.payloads()?.estimate(sizes, paths).await
+    async fn estimate(
+        &self,
+        downloads: WorkingBytes,
+        paths: &[String],
+    ) -> Result<WorkingBytes, Self::Error> {
+        self.payloads()?.estimate(downloads, paths).await
     }
     async fn hash(&self, slot: usize, path: &str) -> Result<Option<String>, Self::Error> {
         self.payloads()?.hash(slot, path).await
@@ -62,7 +67,12 @@ impl<S: ContentSource> PayloadIo for S {
     ) -> Result<(), Self::Error> {
         self.payloads()?.content(slot, request, check).await
     }
-    async fn copy(&self, slot: usize, path: &str, destination: &str) -> Result<(), Self::Error> {
+    async fn copy(
+        &self,
+        slot: usize,
+        path: &str,
+        destination: &str,
+    ) -> Result<String, Self::Error> {
         self.payloads()?.copy(slot, path, destination).await
     }
     async fn merge(
@@ -74,7 +84,7 @@ impl<S: ContentSource> PayloadIo for S {
     ) -> Result<Option<Merge>, Self::Error> {
         self.payloads()?.merge(slot, id, pending, base).await
     }
-    async fn reserve(&self, slot: usize, bytes: f64) -> Result<(), Self::Error> {
+    async fn reserve(&self, slot: usize, bytes: WorkingBytes) -> Result<(), Self::Error> {
         self.payloads()?.reserve(slot, bytes).await
     }
     fn release(&self, slot: usize) {

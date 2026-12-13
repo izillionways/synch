@@ -50,7 +50,7 @@ export function scheduledRuntime(deps: LoopHooks, pipeline: Pipeline) {
       const events = scriptedEvents();
       callbacks = events.callbacks;
       const peer = await deps.realtimeClient.openSession(url, token, cursor, events.callbacks);
-      return { transport: () => events.bind(peer.transport()) };
+      return { transport: renew => events.bind(peer.transport(renew)) };
     },
   });
   return Object.assign(runtime, {
@@ -84,7 +84,7 @@ export function createRealtimeClient(
       const session: SyncRealtimeSession = testSession({
         serverCursor,
         async listEntryStates(request) {
-          return { targetCursor: Math.max(serverCursor, request.sinceCursor), totalEntries: 0, hasMore: false, nextAfter: null, entries: [] };
+          return { targetCursor: Math.max(serverCursor, request.sinceCursor), hasMore: false, nextAfter: null, entries: [] };
         },
         async commitMutations(mutations) {
           return {

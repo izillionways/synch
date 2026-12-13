@@ -14,6 +14,7 @@ fn manual_sync_joins_initialization_and_waits_for_the_unblocked_upload() {
     async {
         let (a, b) = pair();
         blocked(&a).await;
+        a.live.events.take();
         a.live.limit.set(None);
         a.live.deferred.set(true);
         a.live.initializing.close();
@@ -211,7 +212,7 @@ fn pull_only_excludes_auto_and_shared_sessions_until_success_or_failure() {
             let session = || a.replica_session(&socket);
             a.download().close();
             if fail {
-                a.disk().fail_write.set(Some(PATH));
+                a.disk().fail.write.set(Some(PATH));
             }
             let mut pull = Box::pin(a.engine.pull_only(session()).unwrap());
             assert!(pull.as_mut().now_or_never().is_none());
@@ -250,10 +251,11 @@ fn cursor_mismatch_stops_before_any_file_work_or_retry() {
     async {
         let (a, _) = pair();
         a.edit(PATH, "pending").await;
+        a.live.events.take();
         a.vault.cursor.set(10);
         a.engine.start(&a).await.unwrap();
         assert_eq!(a.live.errors.take(), ["history"]);
-        assert!(a.vault.requests.borrow().is_empty());
+        assert!(a.vault.trace.requests.borrow().is_empty());
         assert_eq!(a.upload_reads.get(), 0);
         assert_eq!(a.vault.mutations().await.unwrap().len(), 1);
         assert_eq!(
@@ -321,8 +323,8 @@ fn transient_upload_errors_retry_only_push_and_signal_idle_after_success() {
             let (a, b) = pair();
             a.engine.start(&a).await.unwrap();
             a.finish_connection().await.unwrap();
-            a.live.events.take();
             a.edit(PATH, "retry").await;
+            a.live.events.take();
             a.live.fail_upload.set(Some(error));
             a.engine.core.scheduler.notify_local(&a).unwrap();
             assert_eq!(
@@ -372,7 +374,7 @@ fn failed_initial_handshake_keeps_manual_and_debounced_work_until_reconnect() {
             .tick(&a, a.engine.core.scheduler.timers.tick(Timer::Push))
             .await
             .unwrap();
-        assert!(a.vault.requests.borrow().is_empty());
+        assert!(a.vault.trace.requests.borrow().is_empty());
         assert_eq!(a.remote.uploads.get(), 1);
         assert!(!a.engine.core.scheduler.timers.armed(Timer::SyncRetry));
         a.live.offline.set(false);
@@ -457,10 +459,7 @@ fn live_rules_are_rechecked_before_upload_and_before_commit() {
             assert_eq!(a.remote.uploads.get(), usize::from(!during_read));
             assert_eq!(a.remote.cursor.get(), 0);
             assert_eq!(a.vault.mutations().await.unwrap().len(), 1);
-            operations::LocalHost::queue_scan(&a)
-                .unwrap()
-                .await
-                .unwrap();
+            operations::queue_scan(&a).unwrap().await.unwrap();
             a.retry_after(1000.).await;
             assert!(!a.engine.core.scheduler.timers.armed(Timer::SyncRetry));
             assert!(a.vault.mutations().await.unwrap().is_empty());
@@ -535,9 +534,9 @@ fn targeted_stale_retry_keeps_backoff_and_publishes_the_latest_edit() {
         a.remote.reject_stale.set(true);
         a.engine.core.scheduler.notify_local(&a).unwrap();
         a.engine.core.scheduler.flush_and_wait(&a).await.unwrap();
-        assert_eq!(a.vault.requests.borrow().len(), 2);
-        assert!(a.vault.requests.borrow()[0].get("entryIds").is_none());
-        assert_eq!(a.vault.requests.borrow()[1]["entryIds"], json!([id]));
+        assert_eq!(a.vault.trace.requests.borrow().len(), 2);
+        assert!(a.vault.trace.requests.borrow()[0].get("entryIds").is_none());
+        assert_eq!(a.vault.trace.requests.borrow()[1]["entryIds"], json!([id]));
         let old = a.engine.core.scheduler.timers.tick(Timer::SyncRetry);
         assert_eq!(a.disk().state(&id)["dirty"], first);
         a.edit(PATH, "newer").await;
@@ -571,7 +570,7 @@ fn live_upload_yields_to_pull_or_stop_and_resumes_without_losing_files() {
             for i in 0..FILES {
                 a.disk().put(&format!("{i}.md"), &i.to_string());
             }
-            (&a).scan().await.unwrap();
+            a.scan().await.unwrap();
             a.remote.upload_gate.close();
             a.engine.core.scheduler.notify_local(&a).unwrap();
             let mut push = Box::pin(a.engine.core.scheduler.flush_and_wait(&a));
@@ -588,7 +587,7 @@ fn live_upload_yields_to_pull_or_stop_and_resumes_without_losing_files() {
                 assert_eq!(a.remote.cursor.get(), 0);
                 a.sync().await.unwrap();
             } else {
-                a.vault.write.close();
+                a.vault.gates.write.close();
                 let mut pull = Box::pin(a.engine.core.scheduler.request_pull(&a));
                 assert!(pull.as_mut().now_or_never().is_none());
                 a.remote.upload_gate.open();
@@ -599,7 +598,7 @@ fn live_upload_yields_to_pull_or_stop_and_resumes_without_losing_files() {
                 assert_eq!(a.completed_uploads.borrow().len(), started);
                 // The incoming revision precedes our acknowledgements.
                 assert_eq!(a.cursor(), 0);
-                a.vault.write.open();
+                a.vault.gates.write.open();
                 let (p, q) = jobs.await;
                 p.unwrap();
                 q.unwrap();
@@ -632,14 +631,14 @@ fn older_targeted_snapshot_stops_the_session_without_losing_the_rejected_edit() 
         a.remote.reject_stale.set(true);
         // Let the ordinary pull finish at the current cursor. Roll the server
         // back only once the targeted recovery request has arrived.
-        a.vault.targeted.close();
+        a.vault.gates.targeted.close();
         let mut push = Box::pin(a.engine.core.scheduler.push_due(&a));
         assert!(push.as_mut().now_or_never().is_none());
         a.remote.cursor.set(0);
-        a.vault.targeted.open();
+        a.vault.gates.targeted.open();
         push.await.unwrap();
         assert_eq!(
-            a.vault.requests.borrow().last().unwrap()["entryIds"],
+            a.vault.trace.requests.borrow().last().unwrap()["entryIds"],
             json!([id])
         );
         assert_eq!(a.live.errors.take(), ["behind"]);
@@ -686,10 +685,10 @@ async fn queue_restore(device: &Device, owner: &str, path: &str) {
     )
     .await
     .unwrap();
-    let row = crate::store::Reconcile::try_from(&mutation::Update::from(edit)).unwrap();
+    let update = mutation::Update::from(edit);
     device
         .disk()
-        .commit(Op::Reconcile(vec![row]))
+        .commit(Op::reconcile([&update]))
         .await
         .unwrap();
 }
@@ -723,7 +722,7 @@ fn stale_delete_waits_for_the_new_path_owner_to_publish() {
             b.vault.cursor.set(a.cursor());
             b.start_connected().await.unwrap();
             b.remote.commit_order.borrow_mut().clear();
-            b.vault.targeted.close();
+            b.vault.gates.targeted.close();
             let mut push = Box::pin(b.engine.core.scheduler.push_due(&b));
             assert!(push.as_mut().now_or_never().is_none());
             if restore {
@@ -745,8 +744,8 @@ fn stale_delete_waits_for_the_new_path_owner_to_publish() {
             let deletion = b.disk().state(&old)["dirty"].clone();
             let pending_owner = b.disk().state(&owner)["dirty"].clone();
             let cursor = b.cursor();
-            let writes = b.disk().writes.borrow().len();
-            b.vault.targeted.open();
+            let writes = b.disk().trace.writes.borrow().len();
+            b.vault.gates.targeted.open();
             push.await.unwrap();
             assert_eq!(
                 b.live.errors.take(),
@@ -761,7 +760,7 @@ fn stale_delete_waits_for_the_new_path_owner_to_publish() {
                 [&old, &owner, &old].map(String::as_str)
             );
             assert!(b.vault.mutations().await.unwrap().is_empty());
-            assert_eq!(b.disk().writes.borrow().len(), writes);
+            assert_eq!(b.disk().trace.writes.borrow().len(), writes);
             assert_eq!(b.disk().text(path).as_deref(), Some("owner"));
             assert_eq!(b.entry_id(path).await, owner);
             assert_eq!(

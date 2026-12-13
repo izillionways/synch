@@ -1,10 +1,5 @@
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    future::Future,
-    pin::pin,
-    task::{Context, Poll, Waker},
-};
+pub(crate) use crate::test_support::run_immediate as block_on;
+use std::{cell::RefCell, collections::BTreeMap};
 
 use serde_json::{Value, json};
 
@@ -150,23 +145,15 @@ impl Memory {
     }
 }
 
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("memory store completes synchronously"),
-    }
-}
-
 pub(crate) fn apply(store: &Memory, op: Value) -> Result<bool, String> {
     block_on(run(store, serde_json::from_value(op).unwrap()))
 }
 
 pub(crate) fn ask(store: &Memory, query: Value) -> Value {
-    block_on(super::query::<_, Value>(
-        store,
-        serde_json::from_value(query).unwrap(),
-    ))
-    .unwrap()
+    let query: Query = serde_json::from_value(query).unwrap();
+    query
+        .answer(block_on(store.read(&query.lookups())).unwrap())
+        .unwrap()
 }
 
 pub(crate) fn local(id: &str, path: &str) -> Value {

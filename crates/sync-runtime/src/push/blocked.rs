@@ -1,52 +1,48 @@
 use super::ports::{MetadataContext, MetadataReader};
+pub use crate::mutation::BlockedReason as Reason;
 use crate::{
     Operation,
     coordinator::{self, Coordinator, Resources},
     rules,
-    store::{self, Invalid, Mutation, Op, Query, Tables},
+    store::{self, Invalid, Mutation, Op, Tables, read},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
+use sync_content::{blob::StoredBytes, upload::fits};
 
-#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum Reason {
-    FileTooLarge,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadBlock {
+    FileTooLarge { stored_bytes: StoredBytes },
     IncompatiblePath,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Blocked {
-    pub entry_id: String,
-    pub op: Operation,
-    pub base_revision: u64,
-    pub blob_id: Option<String>,
-    pub encrypted_metadata: String,
-    pub blocked_reason: Option<Reason>,
-    pub blocked_encrypted_size_bytes: Option<u64>,
-    pub blocked_max_file_size_bytes: Option<u64>,
-}
-
-impl Blocked {
-    fn context(&self) -> Result<Option<MetadataContext>, &'static str> {
-        if self.op == Operation::Delete {
-            return Ok(None);
+impl UploadBlock {
+    pub(super) fn reason(self) -> Reason {
+        match self {
+            Self::FileTooLarge { .. } => Reason::FileTooLarge,
+            Self::IncompatiblePath => Reason::IncompatiblePath,
         }
-        MetadataContext::for_base(
-            &self.entry_id,
-            self.op,
-            self.blob_id.as_deref(),
-            self.base_revision,
-        )
-        .map(Some)
+    }
+
+    pub(super) fn stored_bytes(self) -> Option<u64> {
+        match self {
+            Self::FileTooLarge { stored_bytes } => Some(stored_bytes.0),
+            Self::IncompatiblePath => None,
+        }
     }
 }
 
-#[derive(Deserialize)]
-pub struct Remote {
-    pub path: Option<String>,
-    pub deleted: bool,
+fn context(row: &Mutation) -> Result<Option<MetadataContext>, &'static str> {
+    if row.op == Operation::Delete {
+        return Ok(None);
+    }
+    MetadataContext::for_base(
+        &row.entry_id,
+        row.op,
+        row.blob_id.as_deref(),
+        row.base_revision,
+    )
+    .map(Some)
 }
 
 #[derive(Serialize)]
@@ -75,42 +71,18 @@ impl Warnings {
             self.rows.push(warning);
         }
     }
-    fn local(&mut self, row: Blocked, path: String) {
+    fn local(&mut self, row: Mutation, path: String, reason: Reason) {
         self.insert(Warning {
             path,
-            reason: row.blocked_reason.unwrap_or(Reason::FileTooLarge),
+            reason,
             encrypted_size_bytes: row.blocked_encrypted_size_bytes,
             max_file_size_bytes: row.blocked_max_file_size_bytes,
         });
-    }
-    fn remote(&mut self, rows: Vec<Remote>) {
-        for row in rows {
-            if let Some(path) = row.path
-                && !row.deleted
-                && !path.is_empty()
-                && !rules::portable(&path)
-            {
-                self.insert(Warning {
-                    path,
-                    reason: Reason::IncompatiblePath,
-                    encrypted_size_bytes: None,
-                    max_file_size_bytes: None,
-                });
-            }
-        }
     }
     fn finish(self) -> Vec<Warning> {
         self.rows
     }
 }
-
-/// Zero means unlimited. An unknown encrypted size cannot clear an existing
-/// block under a finite limit.
-pub(super) fn fits(limit: u64, encrypted_bytes: Option<u64>) -> bool {
-    limit == 0 || encrypted_bytes.is_some_and(|size| size <= limit)
-}
-
-const FILE_TOO_LARGE: &str = "file_too_large";
 
 pub async fn list<S: Tables, C: MetadataReader>(
     store: &S,
@@ -120,28 +92,31 @@ where
     S::Error: From<C::Error>,
 {
     let mut warnings = Warnings::default();
-    let (sizes, paths) = futures_util::future::join(
-        store::query::<_, Vec<Blocked>>(store, Query::Blocked(FILE_TOO_LARGE.into())),
-        store::query::<_, Vec<Blocked>>(store, Query::Blocked("incompatible_path".into())),
-    )
-    .await;
-    for row in sizes?.into_iter().chain(paths?) {
-        if let Some(context) = row.context().map_err(|message| Invalid(message.into()))? {
+    for row in store::query(store, read::all_blocked()).await? {
+        let row = Mutation::from(row);
+        let reason = Reason::from_stored(row.blocked_reason.as_deref()).map_err(Invalid)?;
+        if let Some(context) = context(&row).map_err(|message| Invalid(message.into()))? {
             let path = crypto.path(&row.encrypted_metadata, &context).await?;
-            warnings.local(row, path);
+            warnings.local(row, path, reason);
         }
     }
-    warnings.remote(store::query(store, Query::Remotes).await?);
+    let mut paths = store
+        .scan(store::ScanFields::RemotePaths, |row| {
+            let path = row.remote_path.as_ref()?;
+            (row.remote_known && !row.remote_deleted && !path.is_empty() && !rules::portable(path))
+                .then(|| (row.remote_updated_at, row.entry_id.clone(), path.clone()))
+        })
+        .await?;
+    store::sort_by_update(&mut paths, |(at, id, _)| (*at, id));
+    for (_, _, path) in paths {
+        warnings.insert(Warning {
+            path,
+            reason: Reason::IncompatiblePath,
+            encrypted_size_bytes: None,
+            max_file_size_bytes: None,
+        });
+    }
     Ok(warnings.finish())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Candidate {
-    entry_id: String,
-    mutation_id: String,
-    base_revision: u64,
-    blocked_encrypted_size_bytes: Option<u64>,
 }
 
 /// Record durable writes even when another worker fails or a quota response
@@ -184,12 +159,15 @@ where
     S::Error: Into<E>,
     O::Error: Into<E>,
 {
-    let rows: Vec<Candidate> = store::query(store, Query::Blocked(FILE_TOO_LARGE.into()))
+    let rows = store::query(store, read::blocked(Reason::FileTooLarge))
         .await
         .map_err(Into::into)?;
 
-    for expected in rows {
-        if !fits(limit, expected.blocked_encrypted_size_bytes) {
+    for expected in rows.into_iter().map(Mutation::from) {
+        if !fits(
+            limit,
+            expected.blocked_encrypted_size_bytes.map(StoredBytes),
+        ) {
             continue;
         }
         let id = expected.entry_id;
@@ -204,18 +182,18 @@ where
             .resolve(owners)
             .await
             .map_err(Into::into)?;
-        let Some(mut current) =
-            store::query::<_, Option<Mutation>>(store, Query::Dirty(id.clone()))
-                .await
-                .map_err(Into::into)?
+        let Some(current) = store::query(store, read::dirty(id.clone()))
+            .await
+            .map_err(Into::into)?
         else {
             continue;
         };
+        let mut current = Mutation::from(current);
         if current.entry_id != id
             || current.mutation_id != expected.mutation_id
             || current.base_revision != expected.base_revision
             || current.status != Some(store::Status::Blocked)
-            || current.blocked_reason.as_deref() != Some(FILE_TOO_LARGE)
+            || current.blocked_reason.as_deref() != Some(Reason::FileTooLarge.as_str())
             || current.blocked_encrypted_size_bytes != expected.blocked_encrypted_size_bytes
         {
             continue;

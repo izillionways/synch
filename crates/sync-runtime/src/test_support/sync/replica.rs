@@ -99,9 +99,6 @@ impl Isolated for Session {
     fn mismatch(&self, message: &str) -> String {
         message.into()
     }
-    async fn cursor(&self) -> Result<u64> {
-        Ok(self.engine.store().unwrap().cursor.get())
-    }
     async fn token(&self) -> Result<()> {
         self.server.authorizing.wait().await;
         Ok(())
@@ -117,25 +114,27 @@ impl Replica<Rc<Vault>> for Session {
     type Workspace = Vault;
     async fn with_workspace(
         &self,
-        vault: Rc<Vault>,
+        attachment: &crate::operations::Attachment<Rc<Vault>>,
+        version: crate::operations::FileVersion,
         socket: Rc<Server>,
         work: impl AsyncFnOnce(&Vault, Options, Check<'_, String>) -> Result<()>,
     ) -> Result<()> {
         assert!(Rc::ptr_eq(&socket, &self.server));
-        let watch = self.engine.core.scheduler.watch_store();
-        let version = self.engine.core.version();
         work(
-            &vault,
+            &attachment.store,
             Options {
                 atomic_writes: false,
                 ..options()
             },
             &|_| {
-                watch.check(|| crate::scheduler::SESSION_STORE_CHANGED.to_string())?;
-                if self.engine.core.version() != version {
-                    return Err("rules changed".into());
-                }
-                Ok(())
+                attachment
+                    .watch
+                    .check(|| crate::scheduler::SESSION_STORE_CHANGED.to_string())?;
+                version.check(
+                    &self.engine.core,
+                    || crate::scheduler::SESSION_STORE_CHANGED.to_string(),
+                    || "rules changed".to_string(),
+                )
             },
         )
         .await
@@ -191,7 +190,7 @@ fn encrypted(path: &str, change: impl FnOnce(&mut State, &mut Vec<u8>)) -> Devic
         .unwrap()
         .unwrap();
     change(&mut entry, &mut blob);
-    let mut vault = Vault::live(vec![page(5, false, vec![entry])], &[]);
+    let mut vault = Vault::write_files(vec![page(5, false, vec![entry])], &[]);
     vault.encrypted = Some(payload::Payloads::new(vault.disk.host(
         encrypted::Downloads {
             cipher: Cipher::new(Default::default(), key()),
@@ -205,7 +204,7 @@ fn encrypted(path: &str, change: impl FnOnce(&mut State, &mut Vec<u8>)) -> Devic
 #[test]
 fn native_pull_installs_authenticated_bytes_and_checkpoints_after_the_write() {
     let d = encrypted("notes/a.md", |_, _| {});
-    d.vault.write.close();
+    d.vault.gates.write.close();
     let mut work = Box::pin(d.pull().unwrap());
     assert!(work.as_mut().now_or_never().is_none());
     assert_eq!(d.vault.cursor.get(), 4);
@@ -220,7 +219,7 @@ fn native_pull_installs_authenticated_bytes_and_checkpoints_after_the_write() {
             .start()
             .is_err()
     );
-    d.vault.write.open();
+    d.vault.gates.write.open();
     assert_eq!(work.now_or_never(), Some(Ok(())));
     assert_eq!(*d.server.opened.borrow(), [4]);
     assert_eq!(d.server.closed.get(), 1);
@@ -228,8 +227,8 @@ fn native_pull_installs_authenticated_bytes_and_checkpoints_after_the_write() {
     let row = d.vault.disk.state("note");
     assert_eq!(row["remote"]["revision"], 1);
     assert!(row["dirty"].is_null());
-    assert_eq!(*d.vault.checkpoints.borrow(), [5]);
-    assert_eq!(d.vault.recoveries.get(), 0);
+    assert_eq!(*d.vault.trace.checkpoints.borrow(), [5]);
+    assert_eq!(d.vault.trace.recoveries.get(), 0);
     let host = &d.vault.encrypted.as_ref().unwrap().host;
     assert_eq!(
         host.cached.borrow()["note"].1,
@@ -308,12 +307,17 @@ fn authenticated_blob_with_the_wrong_hash_never_reaches_disk_or_cache() {
 #[test]
 fn a_failed_write_can_replay_the_same_page_from_the_previous_cursor() {
     let d = encrypted("notes/a.md", |_, _| {});
-    let entries = d.vault.pages.borrow()[0].as_ref().unwrap().entries.clone();
+    let entries = d.vault.source.script().borrow()[0]
+        .as_ref()
+        .unwrap()
+        .entries
+        .clone();
     d.vault
-        .pages
+        .source
+        .script()
         .borrow_mut()
         .push_back(Ok(page(5, false, entries)));
-    d.vault.disk.fail_write.set(Some("notes/a.md"));
+    d.vault.disk.fail.write.set(Some("notes/a.md"));
     assert!(d.run().unwrap_err().contains("write failed"));
     assert_eq!(d.vault.cursor.get(), 4);
     assert!(d.vault.disk.state("note").is_null());
@@ -328,7 +332,7 @@ fn a_failed_write_can_replay_the_same_page_from_the_previous_cursor() {
 #[test]
 fn pending_and_blocked_edits_reject_before_opening_a_socket() {
     for reason in [None, Some("file_too_large"), Some("incompatible_path")] {
-        let d = Device::new(Vault::default(), 0);
+        let d = Device::new(Vault::record_plans(vec![]), 0);
         d.vault.disk.edit("a", "a.md", "local", 0);
         if let Some(reason) = reason {
             let mut dirty = d.vault.disk.state("a")["dirty"].clone();
@@ -382,7 +386,7 @@ fn reservation_survives_stop_and_releases_on_drop_or_disposal() {
 #[test]
 fn dropping_a_suspended_write_closes_the_socket_and_releases_reservations() {
     let d = encrypted("notes/a.md", |_, _| {});
-    d.vault.write.close();
+    d.vault.gates.write.close();
     let mut work = Box::pin(d.pull().unwrap());
     assert!(work.as_mut().now_or_never().is_none());
     drop(work);
@@ -412,15 +416,30 @@ fn reattaching_the_same_store_during_authorization_invalidates_the_session() {
 }
 
 #[test]
+fn rules_changed_during_read_only_authorization_require_a_new_pull() {
+    let d = encrypted("notes/a.md", |_, _| {});
+    d.server.authorizing.close();
+    let mut work = Box::pin(d.pull().unwrap());
+    assert!(work.as_mut().now_or_never().is_none());
+    d.engine.invalidate_file_rules();
+    d.server.authorizing.open();
+    assert_eq!(work.now_or_never(), Some(Err("rules changed".into())));
+    assert_eq!(d.vault.cursor.get(), 4);
+    assert!(d.vault.disk.writer.files.borrow().is_empty());
+    assert_eq!(d.server.closed.get(), 1);
+    d.run().unwrap();
+}
+
+#[test]
 fn a_cursor_ahead_of_the_server_requires_rebuilding_the_replica() {
     let d = encrypted("notes/a.md", |_, _| {});
     d.server.cursor.set(3);
     assert!(
         d.run()
             .unwrap_err()
-            .contains("Move .synch/sync.sqlite aside")
+            .contains("Connect a fresh replica directory")
     );
     assert_eq!(d.server.closed.get(), 1);
-    assert!(d.vault.requests.borrow().is_empty());
+    assert!(d.vault.trace.requests.borrow().is_empty());
     assert_eq!(d.vault.cursor.get(), 4);
 }

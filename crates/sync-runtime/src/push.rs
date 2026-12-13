@@ -2,20 +2,21 @@ pub mod adapter;
 pub mod storage;
 use crate::Operation;
 use serde::{Deserialize, Serialize};
-pub mod acceptance;
+use sync_content::{ContentIdentity, MissingContent};
+mod acceptance;
 pub mod blocked;
 pub mod commit;
 mod driver;
 pub mod payload;
 pub mod ports;
-pub mod prepare;
-pub mod progress;
+mod prepare;
+pub(crate) mod progress;
 mod queue;
 mod run;
-pub mod service;
-pub mod uploads;
+pub(crate) mod service;
+pub(crate) mod uploads;
 pub mod workspace;
-pub use queue::Candidate;
+use queue::Candidate;
 use run::Prepared;
 
 #[derive(Clone, Deserialize)]
@@ -30,13 +31,18 @@ struct Mutation {
 }
 
 impl Mutation {
+    fn identity(&self) -> Result<ContentIdentity<'_>, MissingContent> {
+        ContentIdentity::whole_v2(self.blob_id.as_deref(), self.hash.as_deref())
+    }
+
+    /// Only a committed base can authorize skipping the upload.
     fn references_base(&self) -> bool {
         self.op == Operation::Upsert
             && self.base_revision > 0
-            && self.blob_id.is_some()
-            && self.blob_id == self.base_blob_id
-            && self.hash.is_some()
-            && self.hash == self.base_hash
+            && self.identity().is_ok_and(|identity| {
+                ContentIdentity::whole_v2(self.base_blob_id.as_deref(), self.base_hash.as_deref())
+                    == Ok(identity)
+            })
     }
 }
 

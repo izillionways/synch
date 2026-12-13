@@ -23,15 +23,16 @@ pub trait Control: Clock {
     fn idle(&self) -> Result<(), Self::Error>;
     fn polling(&self) -> bool;
     fn ready_to_poll(&self) -> bool;
-    async fn scan(&self) -> Result<lifecycle::Changes, Self::Error>;
     fn changed(&self);
     fn scan_error(&self, error: Self::Error);
 }
 
+enum DrainMode {
+    Scheduled,
+    Immediate,
+}
+
 impl Scheduler {
-    fn current(&self, run: u64) -> bool {
-        self.schedule.borrow().is_current(run)
-    }
     fn pending_work(&self) -> bool {
         let s = self.schedule.borrow();
         s.pending.pull || s.pending.push
@@ -50,12 +51,21 @@ impl Scheduler {
         self.schedule.borrow_mut().stop();
         self.timers.cancel_all();
     }
-    pub async fn poll_sources<I: Control>(&self, io: &I) {
+    pub async fn poll_sources<I: Control>(
+        &self,
+        io: &I,
+        scan: impl AsyncFnOnce() -> Result<lifecycle::Changes, I::Error>,
+    ) {
         let run = self.schedule.borrow().generation;
-        if !self.current(run) || !io.polling() || !io.ready_to_poll() {
+        let current = self.transfer_current(run);
+        if !current() || !io.polling() || !io.ready_to_poll() || !current() {
             return;
         }
-        match lifecycle::poll(&self.schedule, run, async || io.scan().await).await {
+        let result = lifecycle::poll(&self.schedule, run, scan).await;
+        if !current() {
+            return;
+        }
+        match result {
             Ok(true) => io.changed(),
             Ok(false) => (),
             Err(error) => io.scan_error(error),
@@ -66,10 +76,8 @@ impl Scheduler {
             return Ok(());
         }
         // Report edits even while stopped. The callback can switch vaults.
-        let epoch = self.store_epoch();
+        let current = self.transfer_current(self.schedule.borrow().generation);
         io.local_queued()?;
-        let run = self.schedule.borrow().generation;
-        let current = || self.store_epoch() == epoch && self.current(run);
         if !current() {
             return Ok(());
         }
@@ -90,8 +98,12 @@ impl Scheduler {
         Ok(())
     }
     pub fn flush_push<I: Control>(&self, io: &I) -> Result<(), I::Error> {
-        if self.schedule.borrow().active() && self.timers.armed(Timer::Push) {
+        let current = self.transfer_current(self.schedule.borrow().generation);
+        if current() && self.timers.armed(Timer::Push) {
             self.timers.set(io, Timer::Push, None);
+            if !current() {
+                return Ok(());
+            }
             self.schedule.borrow_mut().queue(Work::Push);
             io.scheduled(false)?;
         }
@@ -103,14 +115,14 @@ impl Scheduler {
         }
         self.schedule.borrow_mut().queue(Work::Pull);
         self.scheduled(io)?;
-        self.run_sync(io, false).await
+        self.run_scheduled(io).await
     }
     pub fn scheduled<I: Control>(&self, io: &I) -> Result<(), I::Error> {
         io.scheduled(Schedule::deferred(&self.schedule, io))
     }
     pub async fn connected<I: Runtime>(&self, io: &I) -> Result<(), I::Error> {
         if self.pending_work() {
-            self.run_sync(io, false).await
+            self.run_scheduled(io).await
         } else if self.schedule.borrow().status().live_and_idle && !self.timers.armed(Timer::Push) {
             io.idle()
         } else {
@@ -122,50 +134,56 @@ impl Scheduler {
             return Ok(());
         }
         self.schedule.borrow_mut().queue(Work::Push);
-        self.run_sync(io, false).await
+        self.run_scheduled(io).await
     }
     pub async fn retry_due<I: Runtime>(&self, io: &I) -> Result<(), I::Error> {
         if self.schedule.borrow().active() && self.pending_work() {
             io.scheduled(false)?;
-            self.run_sync(io, false).await?;
+            self.run_scheduled(io).await?;
         }
         Ok(())
     }
     pub async fn sync_now<I: Runtime>(&self, io: &I) -> Result<bool, I::Error> {
         let run = self.schedule.borrow().generation;
-        if !self.current(run) {
+        let current = self.transfer_current(run);
+        if !current() {
             return Ok(false);
         }
         self.timers.set(io, Timer::Push, None);
         io.scheduled(false)?;
-        if !self.current(run) {
+        if !current() {
             return Ok(false);
         }
         self.schedule.borrow_mut().queue(Work::Both);
-        self.run_sync(io, true).await?;
-        Ok(self.current(run)
+        self.run_sync(io, DrainMode::Immediate).await?;
+        Ok(current()
             && !self.pending_work()
             && !self.timers.armed(Timer::SyncRetry)
             && !self.timers.armed(Timer::Reconnect))
     }
 
+    pub(crate) async fn run_scheduled<I: Runtime>(&self, io: &I) -> Result<(), I::Error> {
+        self.run_sync(io, DrainMode::Scheduled).await
+    }
+
     // Reserve before calling the host. A restarted generation waits for the
     // previous socket's last write, then checks its own work and retry gates.
-    pub async fn run_sync<I: Runtime>(&self, io: &I, force: bool) -> Result<(), I::Error> {
+    async fn run_sync<I: Runtime>(&self, io: &I, mode: DrainMode) -> Result<(), I::Error> {
         let run = self.schedule.borrow().generation;
+        let current = self.transfer_current(run);
         self.drains
             .submit(|| async {
-                if !self.current(run)
+                if !current()
                     || !self.pending_work()
-                    || (!force
+                    || (matches!(mode, DrainMode::Scheduled)
                         && (self.timers.armed(Timer::SyncRetry)
                             || Schedule::deferred(&self.schedule, io)))
                 {
                     return Ok(());
                 }
-                loop {
+                while current() {
                     drain(self, run, io).await?;
-                    if !self.current(run) {
+                    if !current() {
                         return Ok(());
                     }
                     let retry = self.timers.armed(Timer::SyncRetry);
@@ -174,6 +192,9 @@ impl Scheduler {
                             && self.pending_work()
                             && Schedule::deferred(&self.schedule, io));
                     let debounce = self.timers.armed(Timer::Push);
+                    if !current() {
+                        return Ok(());
+                    }
                     let next = self
                         .schedule
                         .borrow_mut()
@@ -184,6 +205,7 @@ impl Scheduler {
                         super::Settled::Done => return Ok(()),
                     }
                 }
+                Ok(())
             })
             .await
     }
@@ -195,7 +217,7 @@ impl Scheduler {
     }
 
     pub async fn wait_sync<I: Runtime>(&self, io: &I) -> Result<(), I::Error> {
-        self.run_sync(io, false).await?;
+        self.run_scheduled(io).await?;
         self.drains.reserve().wait().await;
         Ok(())
     }

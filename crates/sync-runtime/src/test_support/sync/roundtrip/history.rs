@@ -381,7 +381,7 @@ fn restored_note_reaches_both_a_restarted_replica_and_one_that_missed_deletion()
         .await
         .unwrap();
         assert_eq!(result.restored, 1);
-        b.disk().fail_write.set(Some(NOTE));
+        b.disk().fail.write.set(Some(NOTE));
         assert_eq!(
             b.pull(PullMode::Scheduled).await.unwrap_err(),
             "write failed"
@@ -422,7 +422,7 @@ fn reattaching_the_same_store_after_remote_commit_requires_a_fresh_pull() {
         b.commit_reply().open();
         assert_eq!(
             pending.await.unwrap_err(),
-            operations::SESSION_STORE_CHANGED
+            crate::scheduler::SESSION_STORE_CHANGED
         );
         assert_eq!(b.cursor(), 2);
         assert_eq!(b.disk().text(NOTE).as_deref(), Some("current"));
@@ -446,7 +446,7 @@ fn stale_history_cannot_admit_a_restore_against_a_new_attachment() {
         let result = stale
             .restore_version::<&Device>(&a, &&a, NOTE, || panic!("opened replacement store"))
             .await;
-        assert_eq!(result.unwrap_err(), operations::SESSION_STORE_CHANGED);
+        assert_eq!(result.unwrap_err(), crate::scheduler::SESSION_STORE_CHANGED);
         assert!(!a.engine.core.scanned());
     });
 }

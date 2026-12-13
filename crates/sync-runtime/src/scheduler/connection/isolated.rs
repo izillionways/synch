@@ -5,7 +5,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-const REPLICA_MISMATCH: &str = "This device's sync history no longer matches the remote vault. Move .synch/sync.sqlite aside, then run `synch vault connect --vault-id <id>` to rebuild this read-only replica's sync state.";
+const REPLICA_MISMATCH: &str = "This device's sync history no longer matches the remote vault. Connect a fresh replica directory to rebuild this read-only replica's sync state.";
 
 // Cancellation and the operation share ownership. Either may close
 // first, including when the socket arrives after cancellation.
@@ -56,7 +56,6 @@ pub trait Isolated {
     fn sessions(&self) -> &IsolatedSessions<Self::Socket>;
     fn invalid(message: &'static str) -> Self::Error;
     fn mismatch(&self, message: &str) -> Self::Error;
-    async fn cursor(&self) -> Result<u64, Self::Error>;
     async fn token(&self) -> Result<Self::Token, Self::Error>;
     async fn open(
         &self,
@@ -80,6 +79,7 @@ pub(crate) fn check_session<I: Isolated>(store: &StoreWatch) -> Result<(), I::Er
 pub(crate) async fn isolated<I: Isolated, T>(
     io: &I,
     store: &StoreWatch,
+    cursor: impl AsyncFnOnce() -> Result<u64, I::Error>,
     replica: bool,
     work: impl AsyncFnOnce(I::Socket) -> Result<T, I::Error>,
 ) -> Result<T, I::Error> {
@@ -95,7 +95,7 @@ pub(crate) async fn isolated<I: Isolated, T>(
         events.failure.borrow().clone().map_or(Ok(()), Err)
     };
     check()?;
-    let cursor = io.cursor().await?;
+    let cursor = cursor().await?;
     check()?;
     let token = io.token().await?;
     check()?;

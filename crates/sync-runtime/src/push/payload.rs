@@ -1,26 +1,31 @@
-//! Push content on host primitives. Rust decides how to read, verify,
-//! encrypt and upload one file. Plaintext and ciphertext stay in host buffers.
-
+//! Push owns the retry cache and retains verified ciphertext for merge bases.
+//! The content layer reads and verifies the live file on every attempt.
 use std::cell::RefCell;
-
-use sync_platform::{Bytes, Crypto};
+use sync_content::memory::Reservation;
+pub use sync_content::upload::Host as ContentHost;
+use sync_content::upload::{self, Mode, Prepared};
+use sync_platform::Bytes;
 
 use super::{
-    uploads::Transfer,
-    workspace::{Sizes, UploadResult},
+    uploads::{PublicationProof, ReadyContent, Transfer},
+    workspace::UploadResult,
 };
-use crate::crypto::{self, Cipher, encrypted_blob_size};
+use crate::blob::{LogicalBytes, StoredBytes, WholeV2Sizes};
+pub use crate::transfer::Uploaded;
 
 #[allow(async_fn_in_trait)]
-pub trait Host: sync_platform::Content {
-    type Crypto: Crypto<Error = Self::Error, Bytes = Self::Bytes>;
-
-    fn invalid(message: &str) -> Self::Error;
-    fn cipher(&self) -> &Cipher<Self::Crypto>;
-
+pub trait Host: ContentHost + sync_content::ports::Read {
+    type Reservation: Reservation<Error = Self::Error>;
     async fn reserve(&self, bytes: f64) -> Result<Self::Reservation, Self::Error>;
 
-    fn observe(&self, transfer: &Self::Transfer, plaintext_bytes: f64);
+    /// Hosts with stable sequential reads may return the digest directly.
+    async fn read_for_verification(
+        &self,
+        path: &str,
+    ) -> Result<upload::SourceData<Self::Bytes>, Self::Error> {
+        self.read(path).await.map(upload::SourceData::Bytes)
+    }
+
     /// Uploads the ciphertext of the file at `path`.
     async fn upload(
         &self,
@@ -33,58 +38,18 @@ pub trait Host: sync_platform::Content {
     fn retry_cache(&self) -> &crate::memory::RetryCache<Self::Bytes, Self::Error>;
 }
 
-/// The server's answer to one blob upload.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Uploaded {
-    Ready,
-    Quota,
-    TooLarge,
-}
-
-impl Uploaded {
-    /// Other failures keep their original error for retry and session handling.
-    pub fn rejection(status: u16, code: &str) -> Option<Self> {
-        match (status, code) {
-            (413, "quota_exceeded") => Some(Self::Quota),
-            (413, _) => Some(Self::TooLarge),
-            _ => None,
-        }
-    }
-}
-
-/// The stored size of a blob. Files may exceed 4 GiB, so this does not
-/// count in `usize`, which is 32 bits in Wasm.
-pub fn sizes(plaintext_bytes: f64) -> Sizes {
-    Sizes {
-        plaintext_bytes,
-        stored_bytes: plaintext_bytes as u64 + encrypted_blob_size(0) as u64,
-    }
-}
-
-/// Allow for plaintext, ciphertext, the envelope and an HTTP body copy.
-fn working_bytes(sizes: &Sizes) -> f64 {
-    sizes.plaintext_bytes + 3.0 * sizes.stored_bytes as f64
-}
-
-fn oversized(sizes: &Sizes, limit: u64) -> Option<UploadResult> {
-    (!super::blocked::fits(limit, Some(sizes.stored_bytes))).then_some(UploadResult::TooLarge {
-        stored_bytes: sizes.stored_bytes,
-    })
-}
-
 /// What one upload needs to know about its mutation.
-pub struct Request<'a> {
+pub(super) struct Request<'a> {
     pub path: &'a str,
-    pub blob_id: &'a str,
-    pub hash: &'a str,
+    pub identity: sync_content::ContentIdentity<'a>,
     pub metadata: &'a str,
     /// The plaintext size, when the host knows it before reading.
-    pub plaintext_bytes: Option<f64>,
+    pub plaintext_bytes: Option<LogicalBytes>,
     pub limit: u64,
 }
 
 /// One file's upload. It holds the reservation until released.
-pub struct Upload<H: Host> {
+pub(super) struct Upload<H: Host> {
     host: H,
     path: String,
     blob_id: String,
@@ -102,19 +67,37 @@ impl<H: Host> Upload<H> {
         request: Request<'_>,
         transfer: H::Transfer,
     ) -> Result<Self, H::Error> {
-        let estimate = working_bytes(&sizes(request.plaintext_bytes.unwrap_or_default()));
-        let reservation = host.reserve(estimate).await?;
+        let estimate = WholeV2Sizes::for_upload(request.plaintext_bytes.unwrap_or_default())
+            .upload_working_bytes();
+        let reservation = host.reserve(estimate.0).await?;
         Ok(Self {
             host,
             path: request.path.into(),
-            blob_id: request.blob_id.into(),
-            hash: request.hash.into(),
+            blob_id: request.identity.blob_id().into(),
+            hash: request.identity.hash().into(),
             metadata: request.metadata.into(),
             limit: request.limit,
             reservation,
             transfer,
             bytes: RefCell::default(),
         })
+    }
+
+    /// Called on successful staging. Bind the result to the bytes this
+    /// transfer verified, independently of the pending database row.
+    pub(super) fn ready(
+        &self,
+        request: &super::commit::Request,
+        proof: PublicationProof,
+    ) -> ReadyContent {
+        ReadyContent {
+            mutation_id: request.mutation_id.clone(),
+            entry_id: request.entry_id.clone(),
+            base_revision: request.mutation.base_revision,
+            reference: sync_content::ContentRef::WholeV2(self.blob_id.clone()),
+            hash: self.hash.clone(),
+            proof,
+        }
     }
 
     /// Verified ciphertext that a commit may keep as the next merge base.
@@ -124,83 +107,7 @@ impl<H: Host> Upload<H> {
 
     pub fn release(&self) {
         self.bytes.borrow_mut().take();
-        self.host.release(&self.reservation);
-    }
-
-    async fn stage<T>(
-        &self,
-        stage: &str,
-        work: impl AsyncFnOnce() -> Result<T, H::Error>,
-        ok: impl FnOnce(&T) -> bool,
-    ) -> Result<T, H::Error> {
-        self.host.begin(&self.transfer, stage).await?;
-        self.host
-            .finish_stage(&self.transfer, stage, work().await, ok)
-    }
-
-    fn changed(hash: String, sizes: Sizes) -> UploadResult {
-        UploadResult::Changed { hash, sizes }
-    }
-
-    /// Verifies the exact bytes used for encryption, including on retries
-    /// where the server already has the encrypted object. No plaintext
-    /// leaves this function.
-    async fn prepare(&self, encrypt: bool) -> Result<UploadResult, H::Error> {
-        let host = &self.host;
-        let (path, blob, expected) = (
-            self.path.as_str(),
-            self.blob_id.as_str(),
-            self.hash.as_str(),
-        );
-        let (bytes, sizes) = self
-            .stage(
-                "read",
-                async || {
-                    let bytes = host.read(path).await?;
-                    let sizes = sizes(bytes.len() as f64);
-                    host.observe(&self.transfer, sizes.plaintext_bytes);
-                    host.retain(&self.reservation, working_bytes(&sizes))?;
-                    Ok((bytes, sizes))
-                },
-                |_| true,
-            )
-            .await?;
-        let (hash, bytes) = self
-            .stage(
-                "verify",
-                async || host.hash(bytes).await,
-                |(h, _)| h == expected,
-            )
-            .await?;
-        if hash != expected {
-            return Ok(Self::changed(hash, sizes));
-        }
-        if let Some(too_large) = oversized(&sizes, self.limit) {
-            return Ok(too_large);
-        }
-        if encrypt {
-            let sealed = self
-                .stage(
-                    "encrypt",
-                    async || {
-                        host.cipher()
-                            .encrypt_blob(&bytes, blob)
-                            .await
-                            .map_err(cipher_error::<H>)
-                    },
-                    |_| true,
-                )
-                .await?;
-            *self.bytes.borrow_mut() = Some(sealed);
-        }
-        Ok(UploadResult::Ready)
-    }
-}
-
-fn cipher_error<H: Host>(error: crypto::Error<H::Error>) -> H::Error {
-    match error {
-        crypto::Error::Host(error) => error,
-        crypto::Error::Format(message) => H::invalid(&message),
+        self.reservation.release();
     }
 }
 
@@ -216,7 +123,39 @@ impl<H: Host> Transfer for Upload<H> {
         found
     }
     async fn verify(&self, encrypt: bool) -> Result<UploadResult, H::Error> {
-        self.prepare(encrypt).await
+        let mode = if encrypt {
+            Mode::Encrypt {
+                blob_id: &self.blob_id,
+            }
+        } else {
+            Mode::VerifyOnly
+        };
+        let request = upload::Request {
+            source: upload::ContentSource {
+                read: async || {
+                    if encrypt {
+                        self.host
+                            .read(&self.path)
+                            .await
+                            .map(upload::SourceData::Bytes)
+                    } else {
+                        self.host.read_for_verification(&self.path).await
+                    }
+                },
+                expected_hash: &self.hash,
+            },
+            limit: self.limit,
+            mode,
+        };
+        match upload::prepare(&self.host, request, &self.reservation, &self.transfer).await? {
+            Prepared::Sealed(bytes) => {
+                *self.bytes.borrow_mut() = Some(bytes);
+                Ok(UploadResult::Ready(()))
+            }
+            Prepared::Verified => Ok(UploadResult::Ready(())),
+            Prepared::Changed { hash, sizes } => Ok(UploadResult::Changed { hash, sizes }),
+            Prepared::TooLarge { stored_bytes } => Ok(UploadResult::TooLarge { stored_bytes }),
+        }
     }
     async fn upload(&self) -> Result<UploadResult, H::Error> {
         let bytes = self
@@ -230,10 +169,10 @@ impl<H: Host> Transfer for Upload<H> {
                 .upload(&self.blob_id, &self.path, &bytes, &self.transfer)
                 .await?
             {
-                Uploaded::Ready => UploadResult::Ready,
+                Uploaded::Ready => UploadResult::Ready(()),
                 Uploaded::Quota => UploadResult::Quota,
                 Uploaded::TooLarge => UploadResult::TooLarge {
-                    stored_bytes: bytes.len() as u64,
+                    stored_bytes: StoredBytes(bytes.len() as u64),
                 },
             },
         )

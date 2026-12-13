@@ -1,4 +1,7 @@
-use super::{Action, Commit, Deferral, Driver, Open, Outcome, Progress, Staged, Upload, prepare};
+use super::{
+    Action, Commit, Deferral, Driver, Open, Outcome, Progress, Publication, Staged, Submission,
+    Upload, UploadBlock, prepare,
+};
 use std::cell::RefCell;
 
 pub(super) async fn prepare<I: Upload>(
@@ -9,7 +12,7 @@ pub(super) async fn prepare<I: Upload>(
 ) -> Result<Outcome, I::Error> {
     io.authenticate(file).await?;
     progress
-        .register(io.mutation_id(file)?)
+        .register(io.mutation_id(file))
         .map_err(I::invalid)?;
     let input = match io.open(file).await? {
         Open::Deferred => return Ok(Outcome::Deferred),
@@ -19,32 +22,33 @@ pub(super) async fn prepare<I: Upload>(
     if input.request.entry_id != id {
         return Err(I::invalid("Push entry changed during preparation"));
     }
-    match prepare::inspect(&input).map_err(|e| I::invalid(&e))? {
-        prepare::Action::Delete => Ok(Outcome::Ready(input.request)),
-        prepare::Action::Block => {
-            io.block(file, None).await?;
-            Ok(Outcome::IncompatiblePath)
+    let block = match prepare::inspect(&input).map_err(|e| I::invalid(&e))? {
+        prepare::Action::Delete => {
+            return Ok(Outcome::Ready(
+                Publication::new(input.request, None).map_err(I::invalid)?,
+            ));
         }
-        prepare::Action::Upload {
-            reuse_base,
-            retain_ciphertext,
-        } => {
-            if let Some(bytes) = io.size(file).await? {
-                io.block(file, Some(bytes)).await?;
-                return Ok(Outcome::FileTooLarge);
-            }
-            Ok(match io.stage(file, reuse_base, retain_ciphertext).await? {
-                Staged::Ready => Outcome::Ready(input.request),
-                Staged::Retry => Outcome::Retry,
-                Staged::Quota => Outcome::Quota,
-                Staged::Blocked => Outcome::FileTooLarge,
-                Staged::TooLarge { stored_bytes } => {
-                    io.block(file, Some(stored_bytes)).await?;
-                    Outcome::FileTooLarge
+        prepare::Action::Block(block) => block,
+        prepare::Action::Upload(plan) => {
+            let staged = match io.size(file).await? {
+                Some(stored_bytes) => Staged::TooLarge { stored_bytes },
+                None => io.stage(file, plan).await?,
+            };
+            match staged {
+                Staged::Ready(content) => {
+                    return Ok(Outcome::Ready(
+                        Publication::new(input.request, Some(content)).map_err(I::invalid)?,
+                    ));
                 }
-            })
+                Staged::Retry => return Ok(Outcome::Retry),
+                Staged::Quota => return Ok(Outcome::Quota),
+                Staged::Blocked(reason) => return Ok(Outcome::Blocked(reason)),
+                Staged::TooLarge { stored_bytes } => UploadBlock::FileTooLarge { stored_bytes },
+            }
         }
-    }
+    };
+    io.block(file, block).await?;
+    Ok(Outcome::Blocked(block.reason()))
 }
 
 pub(super) type Batch<F> = Vec<(F, Outcome)>;
@@ -56,14 +60,12 @@ pub(super) async fn commit<I: Commit>(
     restored: &mut Vec<I::File>,
     progress: &Progress,
 ) -> Result<(), I::Error> {
-    let complete = |file: &I::File| progress.complete(io.mutation_id(file)?).map_err(I::invalid);
-    let mut files = vec![];
-    let mut headers = vec![];
+    let complete = |file: &I::File| progress.complete(io.mutation_id(file)).map_err(I::invalid);
+    let mut entries = vec![];
     for (file, outcome) in batch {
         let reason = match outcome {
-            Outcome::Ready(request) => {
-                files.push(file.clone());
-                headers.push(request);
+            Outcome::Ready(publication) => {
+                entries.push(Submission { file, publication });
                 continue;
             }
             Outcome::Deferred => {
@@ -72,24 +74,25 @@ pub(super) async fn commit<I: Commit>(
             }
             Outcome::Retry => "requeued",
             Outcome::Quota => "storage_quota_exceeded",
-            Outcome::IncompatiblePath => "incompatible_path",
-            Outcome::FileTooLarge => "file_too_large",
+            Outcome::Blocked(reason) => reason.as_str(),
         };
         io.failed(file, reason)?;
     }
-    if files.is_empty() {
+    if entries.is_empty() {
         return Ok(());
     }
     let send = async {
-        let (checks, verification) = io.verify(&files).await?;
-        if checks.len() != files.len() {
+        let (checks, verification) = io.verify(&entries).await?;
+        if checks.len() != entries.len() {
             return Err(I::invalid("Missing push verification"));
         }
         let mut ready = vec![];
-        let mut requests = Vec::new();
-        for ((request, file), check) in headers.into_iter().zip(&files).zip(checks) {
+        for (submission, check) in entries.iter().zip(checks) {
+            let Submission { file, publication } = *submission;
             if let Some(reason) = check {
-                driver.borrow_mut().defer(request.entry_id.clone(), reason);
+                driver
+                    .borrow_mut()
+                    .defer(publication.request().entry_id.clone(), reason);
                 let message = match reason {
                     Deferral::Restored => {
                         restored.push(file.clone());
@@ -102,15 +105,18 @@ pub(super) async fn commit<I: Commit>(
                 complete(file)?;
                 io.failed(file, message)?;
             } else {
-                requests.push((**request).clone());
-                ready.push(file.clone())
+                ready.push(Submission { file, publication });
             }
         }
-        files = ready;
-        if files.is_empty() {
+        entries = ready;
+        if entries.is_empty() {
             return Ok(None);
         }
-        let replies = io.send(&files, verification).await?;
+        let replies = io.send(&entries, verification).await?;
+        let requests = entries
+            .iter()
+            .map(|submission| submission.publication.request().clone())
+            .collect();
         driver
             .borrow_mut()
             .match_results(requests, replies)
@@ -122,9 +128,9 @@ pub(super) async fn commit<I: Commit>(
         Ok(None) => return Ok(()),
         Ok(Some(value)) => value,
         Err(e) => {
-            for f in &files {
-                io.end_transfer(f, false)?;
-                io.failed(f, "commit_failed")?;
+            for submission in &entries {
+                io.end_transfer(submission.file, false)?;
+                io.failed(submission.file, "commit_failed")?;
             }
             return Err(e);
         }
@@ -133,7 +139,8 @@ pub(super) async fn commit<I: Commit>(
         io.forget(&id)?;
     }
     let mut accepted = vec![];
-    for (file, revision) in files.iter().zip(effects.revisions) {
+    for (submission, revision) in entries.iter().zip(effects.revisions) {
+        let file = submission.file;
         io.end_transfer(file, revision.is_some())?;
         if let Some(revision) = revision {
             accepted.push((file.clone(), revision))
@@ -158,7 +165,7 @@ pub(super) async fn commit<I: Commit>(
             error,
             action,
         } = repair;
-        let file = &files[index];
+        let file = entries[index].file;
         let copied = if matches!(action, Action::Stale) {
             false
         } else {

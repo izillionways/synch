@@ -14,23 +14,22 @@ impl ApplicationHost<Rc<replica::Server>> for Device {
         Ok(())
     }
     fn can_sync(&self) -> bool {
+        self.live.callback("can_sync");
         self.engine.store().is_some()
     }
-    async fn scan_files_for_sync(&self) -> Result<operations::ScanResult> {
-        self.live.events.borrow_mut().push("scan".into());
-        self.live.scanning.wait().await;
-        if self.live.fail_scan.take() {
-            return Err("scan failed".into());
-        }
-        operations::LocalHost::queue_scan(self)?.await
+    fn syncing(&self) -> Result<()> {
+        self.live.callback("syncing");
+        Ok(())
+    }
+    fn scan_io(&self) -> impl crate::operations::ScanHost<Error = String> + '_ {
+        self.live.callback("scan_io");
+        self
     }
     fn report(&self, event: Event<'_>) -> Result<()> {
-        self.live.events.borrow_mut().push(
-            serde_json::to_value(event).unwrap()["type"]
-                .as_str()
-                .unwrap()
-                .into(),
-        );
+        let event = serde_json::to_value(event).unwrap();
+        let name = event["type"].as_str().unwrap();
+        self.live.events.borrow_mut().push(name.into());
+        self.live.callback(name);
         Ok(())
     }
 }
@@ -90,17 +89,112 @@ fn scans(a: &Device) -> usize {
 }
 
 #[test]
+fn scan_status_callback_cannot_redirect_a_reserved_scan_to_a_reopened_store() {
+    crate::test_support::run_ready(async {
+        let (a, _) = pair();
+        a.disk().put("queued.md", "preserve this edit");
+        let engine = a.engine.clone();
+        a.live.callback.replace(Some(Callback {
+            on: "scanning",
+            run: Box::new(move || {
+                let store = engine.detach_store().unwrap();
+                engine.set_store(store, Default::default());
+            }),
+        }));
+        let first = operations::queue_scan(&a).unwrap();
+        assert_eq!(first.await.err().as_deref(), Some("store changed"));
+        assert_eq!(scans(&a), 0);
+        assert!(a.vault.mutations().await.unwrap().is_empty());
+        let retry = operations::queue_scan(&a).unwrap().await.unwrap();
+        assert_eq!(retry.files_queued_for_upsert, 1);
+        assert_eq!(a.vault.mutations().await.unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn sync_report_callback_cannot_redirect_a_manual_scan_or_publish_its_stale_result() {
+    crate::test_support::run_ready(async {
+        for (on, expected_scans) in [
+            ("sync_started", 0),
+            ("syncing", 0),
+            ("scan_io", 0),
+            ("sync_reconciled", 1),
+        ] {
+            let (a, b) = pair();
+            a.disk().put("first.md", "first vault edit");
+            b.disk().put("second.md", "second vault edit");
+            let engine = a.engine.clone();
+            let replacement = b.vault.clone();
+            a.live.callback.replace(Some(Callback {
+                on,
+                run: Box::new(move || {
+                    engine.detach_store();
+                    engine.set_store(replacement, Default::default());
+                }),
+            }));
+            let result = a
+                .engine
+                .sync_once(&a, |_| panic!("published a stale scan"))
+                .await;
+            assert_eq!(
+                result.err().as_deref(),
+                Some(crate::scheduler::SESSION_STORE_CHANGED)
+            );
+            assert_eq!(scans(&a), expected_scans);
+            assert_eq!(a.vault.mutations().await.unwrap().len(), expected_scans);
+            assert!(b.vault.mutations().await.unwrap().is_empty());
+            assert_eq!(a.live.opens.get(), 0);
+        }
+    });
+}
+
+#[test]
+fn watcher_and_poll_cannot_queue_work_for_a_store_replaced_while_opening_scan_io() {
+    for polling in [false, true] {
+        crate::test_support::run_ready(async {
+            let (a, b) = pair();
+            if polling {
+                a.live.polling.set(true);
+                a.start_connected().await.unwrap();
+                a.live.events.take();
+            }
+            a.disk().put("first.md", "first vault edit");
+            let engine = a.engine.clone();
+            let replacement = b.vault.clone();
+            a.live.callback.replace(Some(Callback {
+                on: "scan_io",
+                run: Box::new(move || {
+                    engine.detach_store();
+                    engine.set_store(replacement, Default::default());
+                }),
+            }));
+
+            if polling {
+                let tick = a.engine.core.scheduler.timers.tick(Timer::Poll);
+                a.engine.tick(&a, tick).await.unwrap();
+            } else {
+                a.engine.request_reconcile(&a).await.unwrap();
+            }
+            assert!(a.live.callback.borrow().is_none());
+            assert_eq!(scans(&a), 0);
+            assert!(b.vault.mutations().await.unwrap().is_empty());
+            assert!(a.live.errors.borrow().is_empty());
+        });
+    }
+}
+
+#[test]
 fn manual_requests_share_a_scan_unless_the_host_polls_files() {
     for polling in [false, true] {
         async {
             let (a, _) = pair();
             a.live.polling.set(polling);
             a.live.scanning.close();
-            let mut start = Box::pin(a.engine.realtime(&a, true, false));
+            let mut start = Box::pin(a.engine.start_auto_sync(&a));
             assert!(start.as_mut().now_or_never().is_none());
-            let mut manual = Box::pin(a.engine.realtime(&a, false, true));
+            let mut manual = Box::pin(a.engine.sync_now(&a));
             assert!(manual.as_mut().now_or_never().is_none());
-            let mut again = Box::pin(a.engine.realtime(&a, false, true));
+            let mut again = Box::pin(a.engine.sync_now(&a));
             assert!(again.as_mut().now_or_never().is_none());
             a.live.scanning.open();
             start.await.unwrap();
@@ -112,6 +206,86 @@ fn manual_requests_share_a_scan_unless_the_host_polls_files() {
         }
         .now_or_never()
         .unwrap()
+    }
+}
+
+#[test]
+fn startup_and_manual_sync_share_both_requests_in_either_order() {
+    for manual_first in [false, true] {
+        crate::test_support::run_ready(async {
+            let (a, b) = pair();
+            b.publish(PATH, "remote").await;
+            a.live.scanning.close();
+            let request = async |manual| {
+                if manual {
+                    a.engine.sync_now(&a).await
+                } else {
+                    a.engine.start_auto_sync(&a).await
+                }
+            };
+            let mut first = Box::pin(request(manual_first));
+            let mut follower = Box::pin(request(!manual_first));
+            assert!(first.as_mut().now_or_never().is_none());
+            assert!(follower.as_mut().now_or_never().is_none());
+            a.live.scanning.open();
+            first.await.unwrap();
+            follower.await.unwrap();
+            assert_eq!(scans(&a), 1);
+            assert!(a.engine.links.session().unwrap().watching_storage.get());
+            assert_eq!(a.disk().text(PATH).as_deref(), Some("remote"));
+        });
+    }
+}
+
+#[test]
+fn cancelled_scan_is_not_joinable_while_its_followers_are_still_waiting() {
+    crate::test_support::run_ready(async {
+        let (a, _) = pair();
+        a.live.scanning.close();
+        let mut owner = Box::pin(a.engine.start_auto_sync(&a));
+        assert!(owner.as_mut().now_or_never().is_none());
+        let mut follower = Box::pin(a.engine.sync_now(&a));
+        assert!(follower.as_mut().now_or_never().is_none());
+        drop(owner);
+
+        // A follower still holds the cancelled job until the executor polls it.
+        a.live.scanning.open();
+        a.engine.start_auto_sync(&a).await.unwrap();
+        assert_eq!(scans(&a), 2);
+        assert_eq!(follower.await.unwrap_err(), "Sync request was cancelled.");
+    });
+}
+
+#[test]
+fn cancelling_a_queued_listing_allows_a_fresh_followup_before_followers_resume() {
+    for watcher in [false, true] {
+        crate::test_support::run_ready(async {
+            let (a, _) = pair();
+            a.live.polling.set(true);
+            a.live.scanning.close();
+            let request = async || {
+                if watcher {
+                    a.engine.request_reconcile(&a).await
+                } else {
+                    a.engine.sync_now(&a).await
+                }
+            };
+            let mut running = Box::pin(request());
+            let mut queued = Box::pin(request());
+            let mut follower = Box::pin(request());
+            assert!(running.as_mut().now_or_never().is_none());
+            assert!(queued.as_mut().now_or_never().is_none());
+            assert!(follower.as_mut().now_or_never().is_none());
+            drop(queued);
+            let mut retry = Box::pin(request());
+            assert!(retry.as_mut().now_or_never().is_none());
+
+            a.live.scanning.open();
+            running.await.unwrap();
+            retry.await.unwrap();
+            assert_eq!(scans(&a), 2);
+            assert_eq!(follower.await.unwrap_err(), "Sync request was cancelled.");
+        });
     }
 }
 
@@ -188,7 +362,7 @@ fn stopped_startup_cannot_open_a_connection() {
     async {
         let (a, _) = pair();
         a.live.scanning.close();
-        let mut first = Box::pin(a.engine.realtime(&a, true, true));
+        let mut first = Box::pin(a.engine.start_auto_sync(&a));
         assert!(first.as_mut().now_or_never().is_none());
         a.engine.stop(&a, true).unwrap();
         a.live.scanning.open();
@@ -333,7 +507,7 @@ fn disabled_or_failed_rule_save_releases_deferral_without_transfer() {
 
 #[test]
 fn disposal_waits_for_writes_and_releases_resources_even_if_close_fails() {
-    use crate::{test_support::transfers::Runtime, transfer::Driver};
+    let executor = sync_native::Executor::default();
     async {
         let (a, _) = pair();
         let engine = a.engine.clone();
@@ -341,7 +515,7 @@ fn disposal_waits_for_writes_and_releases_resources_even_if_close_fails() {
         let calls = RefCell::new(Vec::new());
         let mut disposal = Box::pin(engine.clone().dispose(
             a,
-            Driver::new(Runtime::default()),
+            crate::transfer::Driver::new(executor.tasks(|| "closed", |_| false)),
             false,
             async |_| {
                 assert!(engine.store().is_none());
@@ -535,16 +709,16 @@ fn one_shot_pull_commits_each_page_and_resumes_after_a_failed_write() {
         a.remote.page_limit.set(Some(1));
         a.publish("first.md", "one").await;
         a.publish("second.md", "two").await;
-        b.disk().fail_write.set(Some("second.md"));
+        b.disk().fail.write.set(Some("second.md"));
         let first = b.engine.sync_once(&b, |_| Ok(())).await;
         assert!(!first.is_ok_and(|result| result.complete));
         assert_eq!(b.cursor(), 1);
         assert_eq!(b.disk().text("first.md").as_deref(), Some("one"));
         assert!(b.disk().text("second.md").is_none());
         assert!(b.engine.links.session().is_none());
-        let restart = b.vault.requests.borrow().len();
+        let restart = b.vault.trace.requests.borrow().len();
         assert!(b.engine.sync_once(&b, |_| Ok(())).await.unwrap().complete);
-        assert_eq!(b.vault.requests.borrow()[restart]["sinceCursor"], 1);
+        assert_eq!(b.vault.trace.requests.borrow()[restart]["sinceCursor"], 1);
         assert_eq!(b.cursor(), 2);
         assert_eq!(b.disk().text("second.md").as_deref(), Some("two"));
         assert_eq!(b.entry_id("second.md").await, a.entry_id("second.md").await);
@@ -561,15 +735,15 @@ impl crate::application::CommandHost<Rc<replica::Server>> for Device {
     }
 
     async fn close_store(store: Rc<Vault>) -> Result<()> {
-        store.command_events.borrow_mut().push("close");
-        if store.fail_close.get() {
+        store.trace.command_events.borrow_mut().push("close");
+        if store.fail.close.get() {
             return Err("close failed".into());
         }
         Ok(())
     }
 
     fn release(&self) -> impl AsyncFnOnce() -> Result<()> + use<> {
-        let events = self.vault.command_events.clone();
+        let events = self.vault.trace.command_events.clone();
         async move || {
             events.borrow_mut().push("release");
             Ok(())
@@ -580,7 +754,7 @@ impl crate::application::CommandHost<Rc<replica::Server>> for Device {
 fn command(mut device: Device) -> Result<crate::application::SyncResult> {
     let mut executor = std::mem::take(&mut device.executor);
     let engine = device.engine.clone();
-    let events = device.vault.command_events.clone();
+    let events = device.vault.trace.command_events.clone();
     let transfers = device.session.transfers.clone();
     let result = executor.run(crate::application::sync_once(device, |_| Ok(())));
     assert_eq!(*events.borrow(), ["close", "release"]);
@@ -633,6 +807,25 @@ fn native_command_closes_after_scan_failure_and_surfaces_close_failure() {
     let (a, b) = pair();
     a.live.fail_scan.set(true);
     assert_eq!(command(a).err().as_deref(), Some("scan failed"));
-    b.vault.fail_close.set(true);
+    b.vault.fail.close.set(true);
     assert_eq!(command(b).err().as_deref(), Some("close failed"));
+}
+
+#[test]
+fn checking_sync_permission_cannot_start_a_session_for_a_replacement_store() {
+    crate::test_support::run_ready(async {
+        let (a, _) = pair();
+        let engine = a.engine.clone();
+        a.live.callback.replace(Some(Callback {
+            on: "can_sync",
+            run: Box::new(move || {
+                let store = engine.detach_store().unwrap();
+                engine.set_store(store, Default::default());
+            }),
+        }));
+        let result = a.engine.sync_once(&a, |_| Ok(())).await.unwrap();
+        assert!(!result.complete);
+        assert_eq!(a.live.opens.get(), 0);
+        assert!(a.engine.links.session().is_none());
+    })
 }

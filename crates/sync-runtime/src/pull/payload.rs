@@ -1,20 +1,22 @@
-//! File content held by one pull window slot: authenticated remote bytes,
-//! prepared merges and conflict copy sources. Bytes stay in host buffers. The
-//! host supplies memory admission, hashing, vault reads, blob transfer and
-//! the blob cache.
+//! Own the reservations and host buffers for one pull window. Download and
+//! merge prepare content without writing vault files. Installation consumes
+//! that preparation under the application locks.
+mod download;
+mod install;
+mod merge;
 
+use crate::blob::WorkingBytes;
+use crate::{
+    crypto,
+    recovery::host::{self as recovery, MergeIntent},
+    vault::merge_working_bytes,
+};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
-
-use crate::recovery::host::{self as recovery, MergeIntent, MergeMutation, Staged};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::Value;
-use sync_platform::{Bytes, Crypto};
-
-use super::{Base, Download, Merge, Metadata, Pending};
-use crate::{Operation, conflict::merge_bytes, crypto, mutation::Context};
+use sync_content::memory::Reservation;
+use sync_platform::Crypto;
 
 /// Diagnostics stages, matching the host's transfer log.
-pub mod stage {
+mod stage {
     pub const DECRYPT: &str = "decrypt";
     pub const VERIFY: &str = "verify";
 }
@@ -28,7 +30,7 @@ pub struct Cached<'a, B> {
 }
 
 #[allow(async_fn_in_trait)]
-pub trait Host: sync_platform::VaultContent {
+pub trait Host: crate::vault::VaultContent + sync_content::ports::Stages<Self::Error> {
     type Crypto: Crypto<Error = Self::Error, Bytes = Self::Bytes>;
 
     fn invalid(message: &str) -> Self::Error;
@@ -59,10 +61,25 @@ pub trait Host: sync_platform::VaultContent {
     fn now(&self) -> f64;
 }
 
-pub use crate::memory::blob_working_bytes as working_bytes;
-
-fn plaintext_hint(stored: f64) -> f64 {
-    (stored - crypto::encrypted_blob_size(0) as f64).max(0.0)
+/// Pull and recovery must agree on the buffers, reservation and transfer
+/// used for the same file. Hosts need no conversion when a journal is required.
+pub trait RecoveryFor<H: Host>:
+    recovery::Host<
+        Error = H::Error,
+        Bytes = H::Bytes,
+        Reservation = H::Reservation,
+        Transfer = H::Transfer,
+    >
+{
+}
+impl<H: Host, R> RecoveryFor<H> for R where
+    R: recovery::Host<
+            Error = H::Error,
+            Bytes = H::Bytes,
+            Reservation = H::Reservation,
+            Transfer = H::Transfer,
+        >
+{
 }
 
 /// A merge ready to install.
@@ -79,135 +96,37 @@ enum Prepared<B> {
     KeepSource { bytes: B, intent: Box<MergeIntent> },
 }
 
-pub struct Loaded<H: Host> {
-    /// The download plan, as journals record it.
-    plan: Value,
+pub(crate) struct Loaded<H: Host> {
+    revision: recovery::DownloadRevision,
+    previous: Option<recovery::Blob>,
     pub path: String,
-    pub hash: String,
-    pub transfer: H::Transfer,
-    pub bytes: H::Bytes,
+    transfer: H::Transfer,
+    pub(crate) content: crate::blob::VerifiedContent<H::Bytes>,
     ciphertext: Option<H::Bytes>,
     // Snapshot the prepared merge before awaiting host I/O without copying file buffers.
     merge: RefCell<Option<Rc<Prepared<H::Bytes>>>>,
 }
 
 pub struct Payload<H: Host> {
-    pub reservation: H::Reservation,
+    pub(super) reservation: H::Reservation,
     blobs: RefCell<HashMap<String, Rc<Loaded<H>>>>,
-    pub copies: RefCell<HashMap<String, H::Bytes>>,
+    copies: RefCell<HashMap<String, H::Bytes>>,
 }
 
 impl<H: Host> Payload<H> {
-    pub fn blob(&self, id: &str) -> Result<Rc<Loaded<H>>, H::Error> {
+    pub(crate) fn blob(&self, id: &str) -> Result<Rc<Loaded<H>>, H::Error> {
         self.blobs
             .borrow()
             .get(id)
             .cloned()
             .ok_or_else(|| H::invalid("Missing prepared pull content"))
     }
-
-    pub(crate) async fn journal<R>(
-        &self,
-        host: &R,
-        id: &str,
-        expected: Option<&str>,
-        pending: Option<&str>,
-        local_path: Option<&str>,
-        text: bool,
-    ) -> Result<(), H::Error>
-    where
-        R: recovery::FileIo
-            + recovery::JournalIo<H::Error, H::Bytes>
-            + recovery::BlobIo<
-                Error = H::Error,
-                Bytes = H::Bytes,
-                Transfer = H::Transfer,
-                Reservation = H::Reservation,
-            >,
-    {
-        let blob = self.blob(id)?;
-        let merge = blob.merge.borrow().clone();
-        let merge_source = match merge.as_deref() {
-            Some(Prepared::RemoteText { source }) => Some(source),
-            _ => None,
-        };
-        recovery::install_download(
-            host,
-            recovery::Download {
-                plan: &blob.plan,
-                bytes: &blob.bytes,
-                transfer: &blob.transfer,
-                ciphertext: blob.ciphertext.as_ref(),
-            },
-            recovery::InstallPlan {
-                expected,
-                pending,
-                local_path,
-                text,
-                merge_source,
-            },
-            &self.reservation,
-        )
-        .await
-    }
-}
-
-impl<H: Host> Loaded<H> {
-    pub async fn replace<R>(&self, host: &R, local: bool) -> Result<(), H::Error>
-    where
-        R: recovery::JournalIo<H::Error, H::Bytes>
-            + recovery::FileIo<Error = H::Error, Bytes = H::Bytes, Transfer = H::Transfer>,
-    {
-        let merge = self.merge.borrow().clone();
-        let (source, bytes, intent) = match (merge.as_deref(), local) {
-            (
-                Some(Prepared::Local {
-                    source,
-                    bytes,
-                    intent,
-                }),
-                true,
-            ) => (source, bytes, Some(intent.as_ref())),
-            (Some(Prepared::RemoteText { source }), false) => (source, &self.bytes, None),
-            _ => return Err(H::invalid("Missing conditional pull write")),
-        };
-        recovery::replace_text(host, &self.path, source, bytes, &self.transfer, intent).await
-    }
-
-    pub async fn preserve<R>(&self, host: &R, reservation: H::Reservation) -> Result<bool, H::Error>
-    where
-        R: recovery::Host<Error = H::Error, Bytes = H::Bytes, Reservation = H::Reservation>,
-    {
-        let merge = self.merge.borrow().clone();
-        let Some(Prepared::KeepSource { bytes, intent }) = merge.as_deref() else {
-            return Err(H::invalid("Missing preserved merge"));
-        };
-        recovery::preserve_merge(host, reservation, intent, bytes.clone()).await
-    }
-
-    pub async fn commit_merge<R: recovery::EntryWrites<H::Error>>(
-        &self,
-        host: &R,
-    ) -> Result<(), H::Error> {
-        let merge = self.merge.borrow().clone();
-        let Some(Prepared::Local { intent, .. }) = merge.as_deref() else {
-            return Err(H::invalid("Missing local merge"));
-        };
-        recovery::commit_merge(host, intent).await
-    }
 }
 
 /// The slots of one pull. Each slot owns its reservation and content.
-pub struct Payloads<H: Host> {
+pub(crate) struct Payloads<H: Host> {
     pub host: H,
     slots: RefCell<HashMap<usize, Rc<Payload<H>>>>,
-}
-
-fn cipher_error<H: Host>(error: crypto::Error<H::Error>) -> H::Error {
-    match error {
-        crypto::Error::Host(error) => error,
-        crypto::Error::Format(message) => H::invalid(&message),
-    }
 }
 
 impl<H: Host> Payloads<H> {
@@ -226,8 +145,8 @@ impl<H: Host> Payloads<H> {
             .ok_or_else(|| H::invalid("Missing pull reservation"))
     }
 
-    pub async fn reserve(&self, slot: usize, bytes: f64) -> Result<(), H::Error> {
-        let reservation = self.host.reserve(bytes).await?;
+    pub async fn reserve(&self, slot: usize, bytes: WorkingBytes) -> Result<(), H::Error> {
+        let reservation = self.host.reserve(bytes.0).await?;
         let payload = Payload {
             reservation,
             blobs: RefCell::default(),
@@ -239,16 +158,20 @@ impl<H: Host> Payloads<H> {
 
     pub fn release(&self, slot: usize) {
         if let Some(payload) = self.slots.borrow_mut().remove(&slot) {
-            self.host.release(&payload.reservation);
+            payload.reservation.release();
         }
     }
 
     /// Downloads and the local files that conflict copies or merges may read.
-    pub async fn estimate(&self, sizes: &[u64], paths: &[String]) -> Result<f64, H::Error> {
-        let mut bytes: f64 = sizes.iter().map(|size| working_bytes(*size as f64)).sum();
+    pub async fn estimate(
+        &self,
+        downloads: WorkingBytes,
+        paths: &[String],
+    ) -> Result<WorkingBytes, H::Error> {
+        let mut bytes = downloads;
         for path in paths {
             if self.host.exists(path).await? {
-                bytes += self.host.size(path).await? * 8.0;
+                bytes += merge_working_bytes(self.host.size(path).await?);
             }
         }
         Ok(bytes)
@@ -257,19 +180,11 @@ impl<H: Host> Payloads<H> {
     /// The disk hash of `path`, or `None` when it is absent.
     pub async fn hash(&self, slot: usize, path: &str) -> Result<Option<String>, H::Error> {
         let payload = self.slot(slot)?;
-        self.disk_hash(&payload, path).await
-    }
-
-    async fn disk_hash(
-        &self,
-        payload: &Payload<H>,
-        path: &str,
-    ) -> Result<Option<String>, H::Error> {
         if !self.host.exists(path).await? {
             return Ok(None);
         }
-        let size = self.host.size(path).await?;
-        crate::local::read::hash_file(&self.host, path, size, &payload.reservation)
+        self.host
+            .hash_file(path, &payload.reservation)
             .await
             .map(Some)
     }
@@ -283,356 +198,37 @@ impl<H: Host> Payloads<H> {
     }
 
     /// Keeps the current bytes at `path` for a conflict copy at `destination`.
-    pub async fn copy(&self, slot: usize, path: &str, destination: &str) -> Result<(), H::Error> {
+    pub async fn copy(
+        &self,
+        slot: usize,
+        path: &str,
+        destination: &str,
+    ) -> Result<String, H::Error> {
         let payload = self.slot(slot)?;
-        let bytes = self.read(&payload, path).await?;
+        let size = self.host.size(path).await?;
+        let (hash, bytes) = self
+            .host
+            .verified_read(path, size, &payload.reservation)
+            .await?;
         payload
             .copies
             .borrow_mut()
             .insert(destination.into(), bytes);
-        Ok(())
+        Ok(hash)
     }
 
-    pub async fn content(
-        &self,
-        slot: usize,
-        plan: &Download<'_>,
-        check: super::Check<'_, H::Error>,
-    ) -> Result<(), H::Error> {
-        let payload = self.slot(slot)?;
-        if plan.content == super::Content::Adopt {
-            return self.adopt(&payload, plan, check).await;
+    /// Restrict a platform target to its own application slot.
+    pub(crate) fn prepared(self: &Rc<Self>, slot: usize) -> PreparedSlot<H> {
+        PreparedSlot {
+            content: self.clone(),
+            slot,
         }
-        let state = plan.state;
-        let blob_id = state
-            .blob_id
-            .as_deref()
-            .ok_or_else(|| H::invalid("Missing pull blob"))?;
-        let host = &self.host;
-        let transfer = host.transfer(plan.final_path, state.blob_size.map(plaintext_hint))?;
-        check("pull")?;
-        let encrypted = host.download(blob_id, &transfer).await?;
-        check("pull")?;
-        let stored = encrypted.len() as f64;
-        if state.blob_size.is_some_and(|size| size != stored) {
-            return Err(H::invalid(&format!(
-                "Entry state {} blob size does not match metadata.",
-                state.entry_id
-            )));
-        }
-        host.observe(&transfer, plaintext_hint(stored));
-        host.retain(&payload.reservation, working_bytes(stored))?;
-        let plaintext = self
-            .stage(&transfer, stage::DECRYPT, async || {
-                host.cipher()
-                    .decrypt_blob(&encrypted, blob_id)
-                    .await
-                    .map_err(cipher_error::<H>)
-            })
-            .await?;
-        let mismatch = || {
-            H::invalid(&format!(
-                "Entry state {}@{} hash does not match metadata.",
-                state.entry_id, state.revision
-            ))
-        };
-        let (hash, bytes) = self
-            .stage(&transfer, stage::VERIFY, async || {
-                let (hash, bytes) = host.hash(plaintext).await?;
-                if hash != plan.hash {
-                    return Err(mismatch());
-                }
-                Ok((hash, bytes))
-            })
-            .await?;
-        if plan.cache_base {
-            check("pull")?;
-            host.cache(Cached {
-                blob_id,
-                hash: &hash,
-                bytes: &encrypted,
-                entry_id: &state.entry_id,
-            })
-            .await?;
-        }
-        let ciphertext = (!plan.cache_base && !host.atomic_writes()).then_some(encrypted);
-        let loaded = Loaded {
-            plan: serde_json::to_value(plan).map_err(|_| H::invalid("Invalid pull plan"))?,
-            path: plan.final_path.into(),
-            hash: plan.hash.into(),
-            transfer,
-            bytes,
-            ciphertext,
-            merge: RefCell::default(),
-        };
-        payload
-            .blobs
-            .borrow_mut()
-            .insert(state.entry_id.clone(), Rc::new(loaded));
-        Ok(())
     }
-
-    async fn stage<T>(
-        &self,
-        transfer: &H::Transfer,
-        stage: &str,
-        work: impl AsyncFnOnce() -> Result<T, H::Error>,
-    ) -> Result<T, H::Error> {
-        self.host.begin(transfer, stage).await?;
-        self.host
-            .finish_stage(transfer, stage, work().await, |_| true)
-    }
-
-    /// The local file already holds the remote content. Verify it and cache
-    /// it as the merge base when needed.
-    async fn adopt(
-        &self,
-        payload: &Payload<H>,
-        plan: &Download<'_>,
-        check: super::Check<'_, H::Error>,
-    ) -> Result<(), H::Error> {
-        let path = plan.final_path;
-        let host = &self.host;
-        if !host.exists(path).await? {
-            return Err(host.snapshot_changed(path));
-        }
-        if !plan.cache_base {
-            let size = host.size(path).await?;
-            if crate::local::read::hash_file(host, path, size, &payload.reservation).await?
-                != plan.hash
-            {
-                return Err(host.snapshot_changed(path));
-            }
-            return Ok(());
-        }
-        let bytes = self.read(payload, path).await?;
-        let (hash, bytes) = host.hash(bytes).await?;
-        if hash != plan.hash {
-            return Err(host.snapshot_changed(path));
-        }
-        let blob_id = plan
-            .state
-            .blob_id
-            .as_deref()
-            .ok_or_else(|| H::invalid("Missing pull blob"))?;
-        let encrypted = host
-            .cipher()
-            .encrypt_blob(&bytes, blob_id)
-            .await
-            .map_err(cipher_error::<H>)?;
-        check("pull")?;
-        host.cache(Cached {
-            blob_id,
-            hash: &hash,
-            bytes: &encrypted,
-            entry_id: &plan.state.entry_id,
-        })
-        .await
-    }
-
-    /// Three-way merges a pending text edit with the downloaded remote text.
-    /// `None` leaves the conflict to the configured policy.
-    pub async fn merge(
-        &self,
-        slot: usize,
-        id: &str,
-        dirty: &Pending,
-        base: &Base,
-    ) -> Result<Option<Merge>, H::Error> {
-        let payload = self.slot(slot)?;
-        let blob = payload.blob(id)?;
-        let path = blob.path.as_str();
-        let remote_hash = blob.hash.as_str();
-        let remote = &blob.bytes;
-        let state = &blob.plan["state"];
-        let (Some(base_blob), Some(base_hash)) = (&base.blob_id, &base.hash) else {
-            return Err(H::invalid("Incomplete pull merge plan"));
-        };
-        let host = &self.host;
-        let Some((Some(cached_hash), cached)) = host.cached(base_blob).await? else {
-            return Ok(None);
-        };
-        if &cached_hash != base_hash || !host.exists(path).await? {
-            return Ok(None);
-        }
-        host.retain(&payload.reservation, cached.len() as f64 * 8.0)?;
-        let base_bytes = host
-            .cipher()
-            .decrypt_blob(&cached, base_blob)
-            .await
-            .map_err(cipher_error::<H>)?;
-        let local = self.read(&payload, path).await?;
-        let local_text = local.to_vec();
-        let Some(merged) = merge_bytes(&base_bytes.to_vec(), &local_text, &remote.to_vec()) else {
-            return Ok(None);
-        };
-        if std::str::from_utf8(&local_text).is_err() {
-            return Err(H::invalid("Invalid UTF-8 in clean merge source"));
-        }
-        let (merged_hash, merged) = host.hash(H::Bytes::from_vec(merged)).await?;
-        let keep_source = !host.comparable(&local, path)?;
-        let prepared = if merged_hash == remote_hash && !keep_source {
-            Prepared::RemoteText { source: local }
-        } else {
-            let (source_hash, local) = host.hash(local).await?;
-            let intent = self
-                .intent(
-                    &payload,
-                    Intent {
-                        dirty,
-                        path,
-                        remote_hash,
-                        state,
-                        keep_source,
-                        local: &local,
-                        merged: &merged,
-                        merged_hash: &merged_hash,
-                        source_hash: &source_hash,
-                    },
-                )
-                .await?;
-            if keep_source {
-                Prepared::KeepSource {
-                    bytes: merged,
-                    intent,
-                }
-            } else {
-                Prepared::Local {
-                    source: local,
-                    bytes: merged,
-                    intent,
-                }
-            }
-        };
-        let kind = match prepared {
-            Prepared::Local { .. } => Merge::Local,
-            Prepared::RemoteText { .. } => Merge::RemoteText,
-            Prepared::KeepSource { .. } => Merge::KeepSource,
-        };
-        blob.merge.replace(Some(Rc::new(prepared)));
-        Ok(Some(kind))
-    }
-
-    /// The durable record that lets recovery finish a merge after a crash.
-    async fn intent(
-        &self,
-        payload: &Payload<H>,
-        input: Intent<'_, H::Bytes>,
-    ) -> Result<Box<MergeIntent>, H::Error> {
-        let host = &self.host;
-        let cipher = host.cipher();
-        let invalid = || H::invalid("Invalid pull merge plan");
-        let revision = input.state["revision"].as_u64().ok_or_else(invalid)?;
-        let blob_id = host.uuid()?;
-        let source_blob_id = host.uuid()?;
-        let (local, merged) = (input.local, input.merged);
-        host.retain(
-            &payload.reservation,
-            (local.len() + merged.len()) as f64 * 4.0,
-        )?;
-        let seal = async |bytes: &H::Bytes, id: &str| {
-            cipher
-                .encrypt_blob(bytes, id)
-                .await
-                .map(|sealed| STANDARD.encode(sealed.to_vec()))
-                .map_err(cipher_error::<H>)
-        };
-        let staged = Staged {
-            source_ciphertext: seal(local, &source_blob_id).await?,
-            merged_ciphertext: seal(merged, &blob_id).await?,
-            source_blob_id,
-        };
-        let metadata = Metadata {
-            path: input.path.into(),
-            hash: Some(input.merged_hash.into()),
-        };
-        let context = Context {
-            entry_id: &input.dirty.entry_id,
-            revision: revision + 1,
-            op: Operation::Upsert,
-            blob_id: Some(&blob_id),
-        };
-        let encrypted_metadata = cipher
-            .encrypt_metadata(&metadata, &context)
-            .await
-            .map_err(cipher_error::<H>)?;
-        Ok(Box::new(MergeIntent {
-            entry_id: input.dirty.entry_id.clone(),
-            path: input.path.into(),
-            keep_source: Some(input.keep_source),
-            installed: None,
-            source_mutation_id: input.dirty.mutation_id.clone(),
-            staged: Some(staged),
-            source_hash: input.source_hash.into(),
-            remote_updated_at: input.state["updatedAt"].as_f64().ok_or_else(invalid)?,
-            mutation: MergeMutation {
-                entry_id: input.dirty.entry_id.clone(),
-                mutation_id: host.uuid()?,
-                base_revision: revision,
-                base_blob_id: input.state["blobId"].as_str().ok_or_else(invalid)?.into(),
-                base_hash: input.remote_hash.into(),
-                blob_id,
-                hash: input.merged_hash.into(),
-                created_at: host.now(),
-                encrypted_metadata,
-                // Preserve the operation field in the persisted journal.
-                extra: [("op".into(), Value::from("upsert"))].into_iter().collect(),
-            },
-            extra: Default::default(),
-        }))
-    }
-}
-
-struct Intent<'a, B> {
-    dirty: &'a Pending,
-    path: &'a str,
-    remote_hash: &'a str,
-    state: &'a Value,
-    keep_source: bool,
-    local: &'a B,
-    merged: &'a B,
-    merged_hash: &'a str,
-    source_hash: &'a str,
 }
 
 /// A write sees only the slot reserved for its application. Keep host buffers
 /// in their original representation and release map borrows before file I/O.
 pub struct PreparedSlot<H: Host> {
-    pub(crate) content: Rc<Payloads<H>>,
-    pub(crate) slot: usize,
-}
-
-impl<H: Host> PreparedSlot<H> {
-    pub fn payload(&self) -> Result<Rc<Payload<H>>, H::Error> {
-        self.content.slot(self.slot)
-    }
-    pub async fn hash(&self, path: &str) -> Result<Option<String>, H::Error> {
-        self.content.hash(self.slot, path).await
-    }
-    pub fn destination(&self, id: &str) -> Result<super::ExpectedFile, H::Error> {
-        let blob = self.payload()?.blob(id)?;
-        Ok(super::ExpectedFile {
-            path: blob.path.clone(),
-            hash: Some(blob.hash.clone()),
-        })
-    }
-    pub fn conflict_copy(&self, path: &str) -> Result<H::Bytes, H::Error> {
-        self.payload()?
-            .copies
-            .borrow()
-            .get(path)
-            .cloned()
-            .ok_or_else(|| H::invalid("Missing conflict copy"))
-    }
-    pub async fn install(
-        &self,
-        id: &str,
-        write: impl AsyncFnOnce(&str, &H::Bytes) -> Result<(), H::Error>,
-    ) -> Result<(), H::Error> {
-        let blob = self.payload()?.blob(id)?;
-        let host = &self.content.host;
-        host.begin(&blob.transfer, "write").await?;
-        let result = write(&blob.path, &blob.bytes).await;
-        host.finish_stage(&blob.transfer, "write", result, |_| true)
-    }
+    content: Rc<Payloads<H>>,
+    slot: usize,
 }

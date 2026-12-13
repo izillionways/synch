@@ -15,7 +15,7 @@ use sync_runtime::{
     mutation::Metadata,
     mutation::*,
     reconcile::{FileSource, Listed, Scan},
-    store::{Op, Query},
+    store::{Op, read::Read},
 };
 use wasm_bindgen::prelude::*;
 
@@ -44,6 +44,8 @@ extern "C" {
     #[derive(Clone)]
     pub type Host;
     pub type Listing;
+    #[wasm_bindgen(method, catch, js_name=yieldIfNeeded)]
+    async fn yield_if_needed(this: &Listing) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch)]
     async fn files(
         this: &Listing,
@@ -148,7 +150,10 @@ impl<P> Paths for Io<P> {
 }
 
 impl<P> Events for Io<P> {
-    async fn query<T: DeserializeOwned>(&self, query: Query) -> Result<T, JsValue> {
+    async fn local_at(&self, path: &str) -> Result<Option<sync_runtime::mutation::Row>, JsValue> {
+        self.tables.local_at(path).await
+    }
+    async fn query<Q: Read>(&self, query: Q) -> Result<Q::Output, JsValue> {
         self.tables.query(query).await
     }
     async fn commit(&self, op: Op) -> Result<(), JsValue> {
@@ -160,6 +165,18 @@ type Scanner = Io<Listing>;
 impl Scan for Scanner {
     type Error = JsValue;
     type Local = Self;
+    async fn yield_if_needed(&self) -> Result<(), JsValue> {
+        self.source.yield_if_needed().await
+    }
+    async fn entries(&self) -> Result<Vec<sync_runtime::reconcile::Entry>, JsValue> {
+        use sync_runtime::store::{ScanFields, Tables};
+        Ok(self
+            .tables
+            .scan(ScanFields::Reconcile, |row| {
+                Some(row.reconcile_state().into())
+            })
+            .await?)
+    }
     fn local(&self) -> &Self {
         self
     }

@@ -38,6 +38,10 @@ impl Schedule {
             return;
         }
         self.connection = Connection::Stopped;
+        self.reset_transfers();
+    }
+
+    pub(super) fn reset_transfers(&mut self) {
         self.execution = Execution::Idle;
         self.pending = Batch::default();
         self.running = Batch::default();
@@ -209,3 +213,6 @@ pub async fn poll<E>(
     let changes = result?;
     Ok(changes.files_queued_for_upsert > 0 || changes.files_queued_for_delete > 0)
 }
+
+#[cfg(test)]
+mod tests;

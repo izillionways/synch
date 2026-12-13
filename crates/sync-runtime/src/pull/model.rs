@@ -1,5 +1,6 @@
 use crate::Operation;
 use serde::{Deserialize, Serialize};
+use sync_content::{ContentIdentity, MissingContent, blob::StoredBytes};
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -16,16 +17,34 @@ pub struct State {
     pub encrypted_metadata: String,
 }
 impl State {
+    pub(super) fn stored_bytes(&self) -> Result<Option<StoredBytes>, String> {
+        self.blob_size
+            .map(|size| {
+                if !crate::is_safe_size(size) {
+                    return Err(format!(
+                        "Entry state {} has an invalid blob size.",
+                        self.entry_id
+                    ));
+                }
+                Ok(StoredBytes(size as u64))
+            })
+            .transpose()
+    }
+
+    pub(super) fn operation(&self) -> Operation {
+        if self.deleted {
+            Operation::Delete
+        } else {
+            Operation::Upsert
+        }
+    }
+
     /// The context its metadata was sealed for.
     pub fn context(&self) -> crate::mutation::Context<'_> {
         crate::mutation::Context {
             entry_id: &self.entry_id,
             revision: self.revision,
-            op: if self.deleted {
-                crate::Operation::Delete
-            } else {
-                crate::Operation::Upsert
-            },
+            op: self.operation(),
             blob_id: self.blob_id.as_deref(),
         }
     }
@@ -37,6 +56,12 @@ pub(super) struct Entry {
     pub metadata: Metadata,
     pub context_only: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RevisionContent<'a> {
+    Deleted,
+    Present(ContentIdentity<'a>),
+}
+
 impl Entry {
     pub fn id(&self) -> &str {
         &self.state.entry_id
@@ -44,29 +69,33 @@ impl Entry {
     pub fn key(&self) -> String {
         format!("{}:{}", self.id(), self.state.revision)
     }
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn revision_content(&self) -> Result<RevisionContent<'_>, String> {
         let s = &self.state;
-        let reason = if s.deleted {
-            if self.metadata.hash.is_none() {
-                return Ok(());
+        // Preserve v2 metadata authentication even if a legacy tombstone
+        // included a blob ID. A deletion never supplies reusable content.
+        if s.deleted {
+            if self.metadata.hash.is_some() {
+                return Err(format!(
+                    "Deleted entry state {}@{} has a hash.",
+                    self.id(),
+                    s.revision
+                ));
             }
-            return Err(format!(
-                "Deleted entry state {}@{} has a hash.",
-                self.id(),
-                s.revision
-            ));
-        } else if s.blob_id.as_deref().is_none_or(str::is_empty) {
-            "blob"
-        } else if self.metadata.hash.as_deref().is_none_or(str::is_empty) {
-            "hash"
-        } else {
-            return Ok(());
-        };
-        Err(format!(
-            "Entry state {}@{} is missing a {reason}.",
-            self.id(),
-            s.revision
-        ))
+            return Ok(RevisionContent::Deleted);
+        }
+        ContentIdentity::whole_v2(s.blob_id.as_deref(), self.metadata.hash.as_deref())
+            .map(RevisionContent::Present)
+            .map_err(|missing| {
+                let field = match missing {
+                    MissingContent::BlobId => "blob",
+                    MissingContent::Hash => "hash",
+                };
+                format!(
+                    "Entry state {}@{} is missing a {field}.",
+                    self.id(),
+                    s.revision
+                )
+            })
     }
 }
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -106,12 +135,26 @@ pub use crate::mutation::Row;
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Pending {
+    pub created_at: Option<f64>,
     pub entry_id: String,
     pub mutation_id: String,
     pub op: Operation,
     pub base_revision: u64,
     pub blob_id: Option<String>,
     pub encrypted_metadata: String,
+}
+impl From<crate::store::PendingRow> for Pending {
+    fn from(p: crate::store::PendingRow) -> Self {
+        Self {
+            created_at: Some(p.created_at),
+            entry_id: p.entry_id,
+            mutation_id: p.mutation_id,
+            op: p.op,
+            base_revision: p.base_revision,
+            blob_id: p.blob_id,
+            encrypted_metadata: p.encrypted_metadata,
+        }
+    }
 }
 impl Pending {
     pub fn context(&self) -> Option<crate::mutation::Context<'_>> {
@@ -136,6 +179,19 @@ pub struct StoredEntry {
     pub base: Base,
     pub dirty: Option<Pending>,
 }
+impl From<crate::store::StateRow> for StoredEntry {
+    fn from(s: crate::store::StateRow) -> Self {
+        Self {
+            remote: s.remote.map(Into::into),
+            local: s.local,
+            base: Base {
+                blob_id: s.base.blob_id,
+                hash: s.base.hash,
+            },
+            dirty: s.dirty.map(Into::into),
+        }
+    }
+}
 #[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Adoption {
@@ -149,20 +205,22 @@ pub(super) enum Move {
     Rename,
     Alias,
 }
+/// A pending mutation and its merge decision belong to the same incoming entry.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Resolution {
+    pub pending: Option<String>,
+    pub merge: Option<super::Merge>,
+}
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
     pub item: Entry,
     pub existing: Option<Row>,
-    pub adopted: Option<Adoption>,
-    pub displaced: Option<Row>,
-    pub movement: Option<Move>,
-    pub collision: bool,
-    pub path: Option<String>,
+    pub placement: super::Placement,
     pub stored: Option<StoredEntry>,
     pub content: super::Content,
-    pub cache_base: bool,
+    pub resolution: Resolution,
 }
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub(super) struct Batch {
     pub plans: Vec<Plan>,
     pub superseded: Vec<Entry>,
@@ -170,14 +228,21 @@ pub(super) struct Batch {
     pub retire: Vec<String>,
     pub remove: Vec<String>,
     pub snapshot: Vec<String>,
-    pub locks: Locks,
+    pub dependencies: crate::coordinator::Resources,
 }
 #[derive(Default, Debug)]
 #[cfg_attr(test, derive(Clone))]
 pub struct Locks {
     pub entry_ids: Vec<String>,
-    pub dirty_entry_ids: Vec<String>,
     pub paths: Vec<String>,
+}
+impl Locks {
+    pub(super) fn resources(&self) -> crate::coordinator::Resources {
+        crate::coordinator::Resources {
+            entries: self.entry_ids.clone(),
+            paths: self.paths.clone(),
+        }
+    }
 }
 pub use crate::Progress;
 #[derive(Clone, Copy)]

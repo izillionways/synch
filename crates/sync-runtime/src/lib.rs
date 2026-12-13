@@ -1,9 +1,11 @@
+//! Native and Wasm hosts drive synchronization through [`SyncRuntime`] and
+//! implement the platform traits in the domain modules. Queue admission,
+//! checkpoint advancement and recovery decisions stay inside the runtime.
+
 pub mod application;
-pub mod blob;
-pub mod checkpoint;
+mod checkpoint;
 pub mod conflict;
 pub mod coordinator;
-pub mod crypto;
 pub mod diagnostics;
 pub mod history;
 pub mod local;
@@ -15,31 +17,25 @@ pub mod push;
 pub mod realtime;
 pub mod reconcile;
 pub mod recovery;
-pub mod reply;
 pub mod rules;
-pub use application::{Replica, SessionHost, SyncRuntime};
-pub use store::SessionStore;
 pub mod scheduler;
 pub mod store;
 mod text_merge;
-pub mod transfer;
 pub mod transport;
 pub mod vault;
 
-pub use text_merge::merge_text3;
+pub use application::{Replica, SessionHost, SyncRuntime};
+pub use store::SessionStore;
+pub use sync_content::{Operation, blob, crypto, transfer};
+pub use sync_platform::reply;
+use text_merge::merge_text3;
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
     pub total_known: bool,
     pub completed_entries: usize,
     pub total_entries: usize,
-}
-
-#[derive(serde::Deserialize, serde::Serialize, Clone, Copy, Debug, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Operation {
-    Upsert,
-    Delete,
 }
 
 #[derive(serde::Serialize)]
@@ -55,12 +51,40 @@ fn trim_js(value: &str) -> &str {
     value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
-/// The largest integer a JavaScript number holds exactly.
-pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+pub use sync_platform::MAX_SAFE_INTEGER;
+
+fn is_safe_integer(value: f64) -> bool {
+    value.abs() <= MAX_SAFE_INTEGER as f64 && value.fract() == 0.0
+}
+
+fn is_safe_size(value: f64) -> bool {
+    value >= 0.0 && is_safe_integer(value)
+}
+
+#[test]
+fn js_integer_and_size_boundaries() {
+    let max = MAX_SAFE_INTEGER as f64;
+    for value in [0.0, -0.0, 1.0, max] {
+        assert!(is_safe_size(value));
+    }
+    assert!(is_safe_integer(-max));
+    assert!(!is_safe_size(-1.0));
+    for value in [
+        0.5,
+        max + 1.0,
+        -max - 1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ] {
+        assert!(!is_safe_integer(value));
+        assert!(!is_safe_size(value));
+    }
+}
 
 /// Deserializes a `u64` that JavaScript can hold exactly, such as a cursor
 /// the host stores as a number.
-pub fn safe_integer<'de, D: serde::Deserializer<'de>>(value: D) -> Result<u64, D::Error> {
+pub(crate) fn safe_integer<'de, D: serde::Deserializer<'de>>(value: D) -> Result<u64, D::Error> {
     let n = <u64 as serde::Deserialize>::deserialize(value)?;
     if n > MAX_SAFE_INTEGER {
         return Err(serde::de::Error::custom(

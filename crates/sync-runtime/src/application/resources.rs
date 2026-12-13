@@ -2,7 +2,7 @@
 //! them so callers can still retrieve the detached store after shutdown.
 use crate::{
     memory::{ByteBudget, RetryCache},
-    operations::{FileHost, FileOperation, SessionResources},
+    operations::{Attachment, FileHost, FileOperation, SessionResources},
     scheduler::connection::{Abort, Lifetimes, Socket},
     transfer,
 };
@@ -10,18 +10,17 @@ use std::rc::Rc;
 use sync_platform::Bytes;
 
 /// Open the platform journal only when this task wins replay admission.
-pub trait JournalSource<T, H: FileHost>: 'static {
-    type Owners: crate::coordinator::Store<Error = H::Error>;
-    type Journal<'a>: crate::recovery::host::Host<Error = H::Error>
-    where
-        H: 'a;
-    fn owners(host: &H, store: &T) -> Self::Owners;
+pub trait JournalSource<H: FileHost>: 'static {
+    type Store: 'static;
+
+    fn owners(host: &H, store: &Self::Store) -> impl crate::coordinator::Store<Error = H::Error>;
+
     fn open<'a>(
         self,
-        store: T,
+        store: &'a Self::Store,
         policy: &'a FileOperation<H>,
-        check: crate::pull::Check<'a, H::Error>,
-    ) -> Result<Self::Journal<'a>, H::Error>;
+        check: crate::coordinator::Check<'a, H::Error>,
+    ) -> Result<impl crate::recovery::host::Host<Error = H::Error> + 'a, H::Error>;
 }
 
 pub struct LiveSession<S: Socket, A: Abort, D: transfer::Host, B> {
@@ -52,37 +51,49 @@ where
         self.resources.invalidate_replay(operation)
     }
 
-    pub async fn replay<H: FileHost<Error = S::Error> + 'static>(
+    /// Local recovery must use the store and path locks admitted together.
+    pub async fn replay_local<H: FileHost<Error = S::Error> + 'static, J: JournalSource<H>>(
         &self,
-        operation: &FileOperation<H>,
-        work: impl AsyncFnOnce(FileOperation<H>) -> Result<bool, S::Error> + 'static,
-    ) -> Result<(), S::Error> {
-        self.resources.replay(operation, work, &self.executor).await
+        host: &H,
+        attachment: &Attachment<J::Store>,
+        source: J,
+    ) -> Result<(), S::Error>
+    where
+        J::Store: crate::SessionStore<Error = S::Error>,
+    {
+        let policy = attachment.file_operation(host, "local work")?;
+        self.replay_writes(
+            &policy,
+            source,
+            attachment.store.clone(),
+            attachment.state.clone(),
+        )
+        .await
     }
 
-    pub async fn replay_writes<
-        T: 'static,
-        H: FileHost<Error = S::Error> + 'static,
-        J: JournalSource<T, H>,
-    >(
+    pub async fn replay_writes<H: FileHost<Error = S::Error> + 'static, J: JournalSource<H>>(
         &self,
         operation: &FileOperation<H>,
         source: J,
-        store: T,
+        store: J::Store,
         state: crate::coordinator::Coordinator,
     ) -> Result<(), S::Error> {
-        self.replay(operation, async move |policy| {
-            let owners = J::owners(&policy.host, &store);
-            let check = |phase: &str| policy.check(phase);
-            let journals =
-                crate::recovery::host::Journals::new(source.open(store, &policy, &check)?);
-            crate::recovery::recover(&state, &owners, &&journals).await
-        })
-        .await
+        self.resources
+            .replay(
+                operation,
+                async move |policy| {
+                    let owners = J::owners(&policy.host, &store);
+                    let check = |phase: &str| policy.check(phase);
+                    let journal = source.open(&store, &policy, &check)?;
+                    crate::recovery::recover(&state, &owners, &journal).await
+                },
+                &self.executor,
+            )
+            .await
     }
 
     pub fn retry_cache(&self) -> Result<Rc<RetryCache<B, S::Error>>, S::Error> {
         self.resources
-            .retry_cache(|| self.budget.create_retry_cache())
+            .retry_cache(|| self.budget.create_cache(crate::memory::RETRY_CACHE_BYTES))
     }
 }

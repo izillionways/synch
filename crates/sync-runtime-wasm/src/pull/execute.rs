@@ -6,7 +6,9 @@ use crate::recovery::JsRecovery;
 use js_sys::{Error, Reflect};
 
 use sync_runtime::FileStatus;
-use sync_runtime::pull::{Apply, Conflict, ExpectedFile, FileEvent, payload::Payload};
+use sync_runtime::pull::{
+    Apply, Conflict, DiskExpectation, ExpectedFile, FileEvent, payload::Payload,
+};
 use sync_runtime::vault;
 use wasm_bindgen::prelude::*;
 
@@ -37,12 +39,7 @@ impl Apply for Io {
         &'a self,
         check: sync_runtime::pull::Check<'a, JsValue>,
     ) -> Result<JsRecovery<'a>, JsValue> {
-        JsRecovery::new(
-            self.host.clone().into(),
-            self.store.clone(),
-            &self.policy,
-            check,
-        )
+        JsRecovery::new(self.host.clone().into(), &self.store, &self.policy, check)
     }
 
     async fn hidden(&self, path: &str) -> Result<bool, JsValue> {
@@ -71,22 +68,15 @@ impl Apply for Io {
     async fn hash(&self, path: &str) -> Result<Option<String>, JsValue> {
         self.content.hash(path).await
     }
-    async fn install(&self, id: &str) -> Result<(), JsValue> {
+    async fn install(&self, id: &str, expected: &DiskExpectation) -> Result<bool, JsValue> {
         self.content
-            .install(id, async |path, bytes| {
-                vault::write(&Primitives::writer(self.host.as_ref()), path, bytes).await
-            })
+            .install(id, expected, &Primitives::writer(self.host.as_ref()))
             .await
     }
     async fn conflict_copy(&self, path: &str) -> Result<bool, JsValue> {
-        let bytes = self.content.conflict_copy(path)?;
-        vault::create(
-            &Primitives::writer(self.host.as_ref()),
-            path,
-            &bytes,
-            &Primitives::uuid(self.host.as_ref())?,
-        )
-        .await
+        self.content
+            .create_conflict_copy(path, &Primitives::writer(self.host.as_ref()))
+            .await
     }
     fn destination(&self, id: &str) -> Result<ExpectedFile, JsValue> {
         self.content.destination(id)

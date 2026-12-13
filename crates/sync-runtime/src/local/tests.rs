@@ -6,8 +6,9 @@ use crate::{
     mutation::Metadata,
     mutation::{Context, Pending, Writer},
     store::{
-        self, Op, Query,
+        self, Op,
         fixture::{Memory, apply, ask},
+        read,
     },
 };
 use futures_util::FutureExt;
@@ -81,7 +82,10 @@ impl Paths for Store {
     }
 }
 impl Events for Store {
-    async fn query<T: serde::de::DeserializeOwned>(&self, q: Query) -> Result<T> {
+    async fn local_at(&self, path: &str) -> Result<Option<crate::mutation::Row>> {
+        Ok(store::local_at(&self.tables, path).await.unwrap())
+    }
+    async fn query<Q: read::Read>(&self, q: Q) -> Result<Q::Output> {
         Ok(store::query(&self.tables, q).await.unwrap())
     }
     async fn commit(&self, op: Op) -> Result<()> {
@@ -191,6 +195,25 @@ fn matching_bytes_replace_a_pending_delete_or_different_edit() {
         assert_eq!(s.state("a")["dirty"]["blobId"], "blob-a");
         assert_eq!(s.at("a.md")["localMtime"], 11.);
     }
+}
+
+#[test]
+fn renaming_a_pending_edit_reuses_its_blob_but_reverting_chooses_a_fresh_one() {
+    let s = synced();
+    run(&s, "a.md", write("edit", 11., None, false)).unwrap();
+    let edited = s.pending("a").blob_id.unwrap();
+    assert_ne!(edited, "blob-a");
+
+    run(&s, "b.md", write("edit", 12., Some("a.md"), false)).unwrap();
+    s.check_edit("a", "b.md", Some("edit"), 2);
+    assert_eq!(s.pending("a").blob_id.as_deref(), Some(edited.as_str()));
+
+    run(&s, "b.md", write("same", 13., None, false)).unwrap();
+    s.check_edit("a", "b.md", Some("same"), 2);
+    let reverted = s.pending("a").blob_id.unwrap();
+    assert_ne!(reverted, edited);
+    assert_ne!(reverted, "blob-a");
+    assert_eq!(s.state("a")["dirty"]["baseBlobId"], "blob-a");
 }
 
 #[test]

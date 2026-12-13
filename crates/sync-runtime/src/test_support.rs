@@ -1,7 +1,7 @@
 mod crypto;
+mod decisions;
 pub(crate) mod faults;
 pub(crate) mod sync;
-pub(crate) mod transfers;
 pub(crate) mod writer;
 pub(crate) use crypto::TestCrypto;
 
@@ -65,6 +65,14 @@ pub(crate) fn rules(enabled: bool) -> PathRules {
             community_plugin_data: false,
         },
     }
+}
+
+/// Require a synchronous fixture to finish on its first poll. Tests with
+/// gates or cooperating tasks should poll explicitly or use `run_ready`.
+#[track_caller]
+pub(crate) fn run_immediate<T>(work: impl Future<Output = T>) -> T {
+    use futures_util::FutureExt;
+    work.now_or_never().expect("fixture unexpectedly suspended")
 }
 
 /// Drive cooperating in-memory tasks until completion. No external executor

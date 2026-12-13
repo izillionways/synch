@@ -17,6 +17,37 @@ fn records_keep_the_stored_layout_and_unknown_fields() {
 }
 
 #[test]
+fn typed_local_path_lookup_matches_the_wire_query() {
+    let store = Memory::default();
+    let local = local("a", "renamed.md");
+    apply(
+        &store,
+        json!({"applyRemote": remote("a", "original.md", 1)}),
+    )
+    .unwrap();
+    apply(
+        &store,
+        json!({"reconcile": [{"entryId": "a", "local": local}]}),
+    )
+    .unwrap();
+
+    for (path, expected) in [
+        ("renamed.md", local),
+        ("original.md", Value::Null),
+        ("missing.md", Value::Null),
+    ] {
+        let wire = ask(&store, json!({"localAt": path}));
+        assert_eq!(wire, expected);
+        let typed = block_on(local_at(&store, path)).unwrap();
+        let decoded: Option<crate::mutation::Row> = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            serde_json::to_value(typed).unwrap(),
+            serde_json::to_value(decoded).unwrap()
+        );
+    }
+}
+
+#[test]
 fn applies_local_state_and_pending_mutations() {
     let store = Memory::default();
     apply(&store, json!({"applyRemote": remote("a", "a.md", 1)})).unwrap();
@@ -46,6 +77,53 @@ fn applies_local_state_and_pending_mutations() {
 }
 
 #[test]
+fn typed_reconciliation_matches_the_persisted_update_format() {
+    use crate::{
+        Operation, local_fixture,
+        mutation::{Blocked, Dirty, Status, Update},
+    };
+
+    let mut change = Update {
+        entry_id: "a".into(),
+        local: Some(local_fixture::row("a", "a.md", None)),
+        ..Default::default()
+    };
+    let check = |update: &Update| {
+        let wire: Reconcile = serde_json::from_value(json!(update)).unwrap();
+        assert_eq!(json!(Reconcile::from(update)), json!(wire));
+    };
+    check(&change);
+    change.clear_dirty = true;
+    check(&change);
+    change.clear_dirty = false;
+    change.require_base_blob = Some(true);
+    change.dirty = Some(Dirty {
+        pending: local_fixture::pending(Operation::Upsert, "sealed"),
+        mutation_id: "edit".into(),
+        base_blob_id: Some("base".into()),
+        base_hash: Some("base-hash".into()),
+        created_at: 1.25,
+        blocked: None,
+    });
+    check(&change);
+    change.clear_dirty = true;
+    check(&change);
+    change.clear_dirty = false;
+    change.dirty.as_mut().unwrap().blocked = Some(Blocked {
+        status: Status::Blocked,
+        blocked_reason: BlockedReason::IncompatiblePath,
+        blocked_encrypted_size_bytes: 21,
+        blocked_max_file_size_bytes: 30,
+    });
+    check(&change);
+    check(&Update {
+        entry_id: "a".into(),
+        delete_entry: true,
+        ..Default::default()
+    });
+}
+
+#[test]
 fn distinguishes_an_absent_mutation_from_null() {
     let store = Memory::default();
     apply(
@@ -65,6 +143,58 @@ fn distinguishes_an_absent_mutation_from_null() {
     )
     .unwrap();
     assert!(!store.get("a").unwrap().dirty);
+}
+
+#[test]
+fn reconciliation_uses_the_same_precedence_for_base_reads_and_writes() {
+    // Restoring an excluded baseline can clear an edit and then queue a new
+    // one in the same update. Only the replacement needs its base checked.
+    let next = mutation("a");
+    for (fields, expected) in [
+        (json!({}), Some("old")),
+        (json!({"clearDirty": true}), None),
+        (json!({"dirty": null}), None),
+        (json!({"dirty": null, "clearDirty": true}), None),
+        (json!({"dirty": next}), Some("m-a")),
+        (json!({"dirty": next, "clearDirty": true}), Some("m-a")),
+    ] {
+        for delete in [false, true] {
+            let store = Memory::default();
+            let mut old = mutation("a");
+            old["mutationId"] = json!("old");
+            apply(&store, json!({"markDirty": {"mutation": old}})).unwrap();
+            let mut update = json!({
+                "entryId": "a", "deleteEntry": delete, "requireBaseBlob": true,
+                "local": local("a", "new.md")
+            });
+            update
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let batch = json!({"reconcile": [update]});
+            let plan = Plan::new(serde_json::from_value(batch.clone()).unwrap());
+            if !delete && expected == Some("m-a") {
+                assert_eq!(plan.reads().blobs, ["base"]);
+                let before = store.get("a");
+                assert!(apply(&store, batch.clone()).is_err());
+                assert_eq!(store.get("a"), before);
+                store
+                    .blobs
+                    .borrow_mut()
+                    .insert("base".into(), Some("base-hash".into()));
+            } else {
+                assert!(plan.reads().blobs.is_empty(), "{batch}");
+            }
+            apply(&store, batch.clone()).unwrap();
+            if delete {
+                assert!(store.get("a").is_none(), "{batch}");
+            } else {
+                let row = store.get("a").unwrap();
+                assert_eq!(row.local_path_key.as_deref(), Some("new.md"));
+                assert_eq!(row.pending_mutation_id.as_deref(), expected, "{batch}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -125,6 +255,28 @@ fn rejects_the_whole_batch_without_its_required_base() {
 }
 
 #[test]
+fn a_shared_base_is_read_once_but_checked_against_every_edit() {
+    let store = Memory::default();
+    store
+        .blobs
+        .borrow_mut()
+        .insert("base".into(), Some("base-hash".into()));
+    let mut other = mutation("b");
+    other["baseHash"] = json!("different");
+    let batch = json!({"reconcile": [
+        {"entryId": "a", "dirty": mutation("a"), "requireBaseBlob": true},
+        {"entryId": "b", "dirty": other, "requireBaseBlob": true},
+    ]});
+    let plan = Plan::new(serde_json::from_value(batch).unwrap());
+    assert_eq!(plan.reads().blobs, ["base"]);
+    assert_eq!(
+        block_on(store.transact(plan)),
+        Err("Dirty entry b requires cached base blob base.".into())
+    );
+    assert!(store.entries.borrow().is_empty());
+}
+
+#[test]
 fn swaps_unique_paths_within_one_batch() {
     let store = Memory::default();
     let batch = |a: &str, b: &str| {
@@ -139,7 +291,11 @@ fn swaps_unique_paths_within_one_batch() {
         store.get("a").unwrap().local_path_key.as_deref(),
         Some("y.md")
     );
-    assert_eq!(ask(&store, json!({"localAt": "x.md"}))["entryId"], "b");
+    for (path, owner) in [("x.md", "b"), ("y.md", "a")] {
+        let row = block_on(local_at(&store, path)).unwrap().unwrap();
+        assert_eq!(row.entry_id, owner);
+        assert_eq!(ask(&store, json!({"localAt": path}))["entryId"], owner);
+    }
 }
 
 #[test]
@@ -335,6 +491,9 @@ fn lists_rows_in_update_order_and_pending_mutations_in_queue_order() {
             .collect::<Vec<_>>()
     };
     assert_eq!(ids(ask(&store, json!("remotes"))), ["b", "c", "a"]);
+    let remotes: Vec<crate::mutation::Row> =
+        serde_json::from_value(ask(&store, json!("remotes"))).unwrap();
+    assert_eq!(block_on(query(&store, read::Remotes)).unwrap(), remotes);
     for (id, at) in [("a", 3), ("b", 1), ("c", 2)] {
         let mut m = mutation(id);
         m["createdAt"] = json!(at);
@@ -462,5 +621,175 @@ fn resolves_sparse_blobs_before_publishing_any_part_of_a_batch() {
         !store
             .transact_remote::<()>(plan(), &[], |_| panic!("stale batch"))
             .unwrap()
+    );
+}
+
+#[test]
+fn stored_and_host_push_evidence_make_the_same_conditional_write() {
+    let store = Memory::default();
+    apply(&store, json!({"applyRemote": remote("a", "a.md", 3)})).unwrap();
+    apply(&store, json!({"applyLocal": local("a", "a.md")})).unwrap();
+    let mut pending = mutation("a");
+    pending["status"] = json!("blocked");
+    pending["blockedReason"] = json!("file_too_large");
+    pending["blockedEncryptedSizeBytes"] = json!(143);
+    pending["blockedMaxFileSizeBytes"] = json!(100);
+    pending.as_object_mut().unwrap().remove("baseHash");
+    apply(&store, json!({"markDirty": {"mutation": pending}})).unwrap();
+    let state = store.get("a").unwrap().state();
+    let host_state = ask(&store, json!({"state": "a"}));
+    assert!(host_state["dirty"].get("baseHash").is_none());
+    let mut next = state.clone();
+    next.remote.as_mut().unwrap().revision = 4;
+    let mut host_next = host_state.clone();
+    host_next["remote"]["revision"] = json!(4);
+    let host: Op = serde_json::from_value(json!({"commitPush": [{
+        "expected": host_state, "next": host_next, "blob": true
+    }]}))
+    .unwrap();
+    let typed = Plan::new(Op::CommitPush(vec![PushWrite::observed(
+        Some(state),
+        next.into(),
+        true,
+    )]));
+    let host = Plan::new(host);
+    assert_eq!(typed.reads(), host.reads());
+
+    // A legacy field changed independently after the read. The write
+    // updates the accepted revision while preserving the new host value.
+    store
+        .entries
+        .borrow_mut()
+        .get_mut("a")
+        .unwrap()
+        .extra
+        .insert("legacy".into(), json!([7]));
+    for still_current in [true, false] {
+        if !still_current {
+            pending["blockedMaxFileSizeBytes"] = json!(120);
+            apply(&store, json!({"markDirty": {"mutation": pending}})).unwrap();
+        }
+        let rows = vec![vec![store.get("a").unwrap()]];
+        let typed = typed.decide(rows.clone(), vec![]).unwrap();
+        let external = host.decide(rows, vec![]).unwrap();
+        assert_eq!(typed, external);
+        assert_eq!(typed.is_some(), still_current);
+        if let Some(writes) = typed {
+            assert_eq!(writes.put[0].remote_revision, 4);
+            assert_eq!(writes.put[0].extra["legacy"], json!([7]));
+        }
+    }
+}
+
+#[test]
+fn typed_reads_match_wire_queries_for_renames_and_pending_edits() {
+    fn check<Q: read::Read>(store: &Memory, request: Q, wire: Value)
+    where
+        Q::Output: serde::de::DeserializeOwned + std::fmt::Debug + PartialEq,
+    {
+        let expected: Q::Output = serde_json::from_value(ask(store, wire)).unwrap();
+        assert_eq!(block_on(query(store, request)).unwrap(), expected);
+    }
+    let store = Memory::default();
+    apply(&store, json!({"applyRemote":remote("a","old.md",1)})).unwrap();
+    apply(
+        &store,
+        json!({"reconcile":[{"entryId":"a","local":local("a","new.md"),"dirty":mutation("a")}]}),
+    )
+    .unwrap();
+    for id in ["a", "missing"] {
+        check(&store, read::entry(id.into()), json!({"entry":id}));
+        check(&store, read::remote(id.into()), json!({"remote":id}));
+        check(&store, read::local(id.into()), json!({"local":id}));
+        check(&store, read::dirty(id.into()), json!({"dirty":id}));
+        check(&store, read::state(id.into()), json!({"state":id}));
+    }
+    for path in ["old.md", "new.md"] {
+        check(&store, read::EntryAt(path.into()), json!({"entryAt":path}));
+    }
+    check(&store, read::pending(), json!({"pending":{"exclude":[]}}));
+    let mut blocked = mutation("b");
+    blocked["status"] = json!("blocked");
+    blocked["blockedReason"] = json!("file_too_large");
+    apply(&store, json!({"markDirty":{"mutation":blocked}})).unwrap();
+    check(
+        &store,
+        read::blocked(BlockedReason::FileTooLarge),
+        json!({"blocked":"file_too_large"}),
+    );
+    // The scanner consumes a narrower projection than the stored snapshot.
+    let expected: Vec<crate::reconcile::Entry> =
+        serde_json::from_value(ask(&store, json!("reconcileStates"))).unwrap();
+    let entries: Vec<_> = block_on(query(&store, read::ReconcileStates))
+        .unwrap()
+        .into_iter()
+        .map(crate::reconcile::Entry::from)
+        .collect();
+    assert_eq!(json!(entries), json!(expected));
+}
+
+#[test]
+fn skipped_remote_changes_check_only_live_paths_and_keep_other_owners() {
+    let store = Memory::default();
+    apply(
+        &store,
+        json!({"applyRemote": remote("owner", "taken.md", 1)}),
+    )
+    .unwrap();
+    let owner = store.get("owner").unwrap();
+    let mut row: RemoteRow = serde_json::from_value(remote("skipped", "taken.md", 2)).unwrap();
+    let skipped = Plan::new(Op::RecordSkipped(row.clone()));
+    assert_eq!(skipped.reads().op, "applyRemote");
+    assert_eq!(
+        skipped.reads().entries,
+        [
+            Lookup::Id("skipped".into()),
+            Lookup::RemotePath("taken.md".into()),
+        ]
+    );
+    assert!(block_on(store.transact(skipped)).unwrap());
+    assert_eq!(store.get("owner"), Some(owner));
+    let saved = store.get("skipped").unwrap();
+    assert_eq!(saved.remote_revision, 2);
+    assert_eq!(saved.remote_path, None);
+
+    row.deleted = true;
+    let deleted = Plan::new(Op::RecordSkipped(row));
+    assert_eq!(deleted.reads().entries, [Lookup::Id("skipped".into())]);
+}
+
+#[test]
+fn stale_push_tail_preserves_displaced_owners_until_the_whole_batch_matches() {
+    let store = Memory::default();
+    apply(
+        &store,
+        json!({"applyRemote":remote("owner", "former.md", 1)}),
+    )
+    .unwrap();
+    apply(&store, json!({"applyLocal":local("owner", "moved.md")})).unwrap();
+    apply(&store, json!({"markDirty":{"mutation":mutation("owner")}})).unwrap();
+    let owner = store.get("owner").unwrap();
+    let mut batch = vec![];
+    for (id, path) in [("new", "former.md"), ("last", "last.md")] {
+        apply(&store, json!({"applyLocal":local(id,path)})).unwrap();
+        let expected = ask(&store, json!({"state":id}));
+        let mut next = expected.clone();
+        next["remote"] = remote(id, path, 1);
+        batch.push(json!({"expected": expected, "next": next, "blob": false}));
+    }
+    let before = store.entries.borrow().clone();
+    let mut stale = batch.clone();
+    stale[1]["expected"] = Value::Null;
+    assert!(!apply(&store, json!({"commitPush":stale})).unwrap());
+    assert_eq!(*store.entries.borrow(), before);
+
+    assert!(apply(&store, json!({"commitPush":batch})).unwrap());
+    let mut displaced = owner;
+    displaced.remote_path = None;
+    displaced.remote_path_key = None;
+    assert_eq!(store.get("owner"), Some(displaced));
+    assert_eq!(
+        store.get("new").unwrap().remote_path.as_deref(),
+        Some("former.md")
     );
 }

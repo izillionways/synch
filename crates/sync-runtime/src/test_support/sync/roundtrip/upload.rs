@@ -1,5 +1,6 @@
 use super::*;
-use push::payload::{Host, Uploaded};
+use push::payload::{ContentHost, Host, Uploaded};
+use sync_content::ports;
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum StatSource {
@@ -21,26 +22,23 @@ pub(super) struct Session<'a> {
     pub live: Option<Rc<replica::Server>>,
     pub writer: &'a Disk,
 }
-impl sync_platform::Content for &Device {
-    type Error = String;
-    type Bytes = Vec<u8>;
-    type Reservation = encrypted::Reservation;
-    type Transfer = ();
-    fn retain(&self, r: &Self::Reservation, bytes: f64) -> Result<()> {
-        r.retain(bytes)
-    }
-    fn release(&self, r: &Self::Reservation) {
-        r.release()
-    }
+impl ports::Read for &Device {
     async fn read(&self, p: &str) -> Result<Vec<u8>> {
         self.reading.wait().await;
         self.upload_reads.set(self.upload_reads.get() + 1);
         let indexed = self.disk().indexed_path(p).ok_or("missing upload")?;
         Ok(self.disk().writer.files.borrow()[&indexed].clone())
     }
+}
+impl ports::Hash for &Device {
+    type Error = String;
+    type Bytes = Vec<u8>;
     async fn hash(&self, b: Vec<u8>) -> Result<(String, Vec<u8>)> {
         Ok((disk::hash(&b), b))
     }
+}
+impl ports::Stages<String> for &Device {
+    type Transfer = ();
     async fn begin(&self, _: &(), stage: &str) -> Result<()> {
         if let Some(log) = &self.upload_log {
             log.stages.borrow_mut().push(format!("{stage} started"));
@@ -55,7 +53,8 @@ impl sync_platform::Content for &Device {
         Ok(())
     }
 }
-impl Host for &Device {
+
+impl ContentHost for &Device {
     type Crypto = TestCrypto;
     fn invalid(m: &str) -> String {
         m.into()
@@ -63,10 +62,13 @@ impl Host for &Device {
     fn cipher(&self) -> &Cipher<TestCrypto> {
         &self.disk().identity.as_ref().unwrap().cipher
     }
+    fn observe(&self, _: &Self::Transfer, _: f64) {}
+}
+impl Host for &Device {
+    type Reservation = encrypted::Reservation;
     async fn reserve(&self, bytes: f64) -> Result<Self::Reservation> {
         self.disk().budget().request(bytes).await
     }
-    fn observe(&self, _: &Self::Transfer, _: f64) {}
     async fn upload(&self, id: &str, _: &str, b: &Vec<u8>, _: &Self::Transfer) -> Result<Uploaded> {
         if let Some(log) = &self.upload_log {
             log.stages.borrow_mut().push("upload".into());
@@ -88,14 +90,12 @@ impl push::storage::Backend for Disk {
     fn invalid(m: &str) -> String {
         m.into()
     }
-    async fn query<T: serde::de::DeserializeOwned>(&self, q: Query) -> Result<T> {
-        if matches!(q, Query::States(_)) {
-            self.acceptance_read.wait().await;
-        }
-        store::query(self.tables(), q).await
+    fn entries(&self) -> &impl store::Tables<Error: Into<String>> {
+        self.tables()
     }
-    async fn run(&self, op: Op) -> Result<bool> {
-        store::run(self.tables(), op).await
+    async fn states(&self, ids: &[&str]) -> Result<Vec<Option<store::StateRow>>> {
+        self.gates.acceptance_read.wait().await;
+        store::states(self.tables(), ids).await
     }
 }
 impl coordinator::Store for Disk {
@@ -115,18 +115,6 @@ impl coordinator::Store for Disk {
 }
 impl workspace::Files for Disk {
     type Error = String;
-    fn device(&self, path: &str) -> Result<bool> {
-        Ok(self
-            .identity
-            .as_ref()
-            .unwrap()
-            .rules
-            .borrow()
-            .excludes_upload(path, true))
-    }
-    async fn excluded(&self, path: &str) -> Result<bool> {
-        Ok(self.alias(path).await?.excluded())
-    }
     async fn hidden(&self, path: &str) -> Result<bool> {
         Ok(self.hidden.contains(path))
     }
@@ -148,7 +136,8 @@ impl workspace::Files for Disk {
         .await
     }
     fn conflict(&self, id: &str, _: crate::Operation, _: &str, copy: Option<&str>) -> Result<()> {
-        self.push_copies
+        self.trace
+            .push_copies
             .borrow_mut()
             .push((id.into(), copy.map(str::to_owned)));
         Ok(())
@@ -207,7 +196,7 @@ impl<'a> adapter::Host for Session<'a> {
     }
     fn event(
         &self,
-        _: &Value,
+        _: crate::Operation,
         path: &str,
         status: crate::diagnostics::files::FileStatus<'_>,
     ) -> Result<()> {
@@ -225,15 +214,14 @@ impl<'a> adapter::Host for Session<'a> {
     fn delay(&self, _: u32) -> futures_util::future::LocalBoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
-    async fn reconcile(&self) -> Result<()> {
-        self.device.scan().await
-    }
     fn stalled(&self) -> String {
         "stalled".into()
     }
     type Payload = Vec<Value>;
-    fn encode(&self, rows: Vec<Value>) -> Result<Vec<Value>> {
-        Ok(rows)
+    fn encode(&self, rows: &[push::commit::WireMutation<'_>]) -> Result<Vec<Value>> {
+        rows.iter()
+            .map(|row| serde_json::to_value(row).map_err(|e| e.to_string()))
+            .collect()
     }
     async fn send(&self, rows: Vec<Value>) -> Result<Vec<push::commit::Reply>> {
         if self

@@ -1,64 +1,52 @@
 //! Store mutations share the coordinator with pull and local events. Never
 //! retain an entry lock while reserving upload memory or waiting on the server.
 use super::{
-    blocked::Reason,
+    blocked::{Reason, UploadBlock},
     commit::{Action, Request, ServerRejection},
     prepare::Input,
     service::{Deferral, Open, Staged},
+    uploads::{PublicationProof, ReadyContent},
 };
+use crate::blob::{StoredBytes, WholeV2Sizes};
 use crate::{
     Operation,
     coordinator::{self, Coordinator, Resources, Watch},
     local::{Spellings, Stat},
     mutation::{self, Context, Row, Update, Writer},
 };
-use serde::{Deserialize, Serialize};
-
-#[derive(Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct Version {
-    pub entry_id: String,
-    mutation_id: String,
-    base_revision: u64,
-}
-impl Version {
-    fn matches(&self, request: &Request) -> bool {
-        self.entry_id == request.entry_id
-            && self.mutation_id == request.mutation_id
-            && self.base_revision == request.mutation.base_revision
-    }
-}
+use serde::Serialize;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Status {
-    status: &'static str,
-    blocked_reason: Option<Reason>,
+pub(super) struct Status {
+    status: crate::store::Status,
+    blocked_reason: Reason,
     blocked_encrypted_size_bytes: Option<u64>,
     blocked_max_file_size_bytes: Option<u64>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Replacement {
+pub(super) struct Replacement {
     mutation_id: String,
     blob_id: String,
     encrypted_metadata: String,
 }
 
-#[allow(async_fn_in_trait)]
-pub trait Storage {
-    type Error;
-    // Keep the exact store row when patching status or authenticated identity.
-    type Original;
-    async fn dirty(&self, id: &str) -> Result<Option<(Version, Self::Original)>, Self::Error>;
-    async fn status(&self, original: Self::Original, patch: Status) -> Result<(), Self::Error>;
-    async fn current(&self, request: &Request) -> Result<Option<Self::Original>, Self::Error> {
-        Ok(self
-            .dirty(&request.entry_id)
-            .await?
-            .filter(|(v, _)| v.matches(request))
-            .map(|(_, row)| row))
+impl Status {
+    pub(super) fn apply(self, row: &mut crate::store::Mutation) {
+        row.status = Some(self.status);
+        row.blocked_reason = Some(self.blocked_reason.as_str().into());
+        row.blocked_encrypted_size_bytes = self.blocked_encrypted_size_bytes;
+        row.blocked_max_file_size_bytes = self.blocked_max_file_size_bytes;
+    }
+}
+
+impl Replacement {
+    pub(super) fn apply(self, row: &mut crate::store::Mutation) {
+        row.mutation_id = self.mutation_id;
+        row.blob_id = Some(self.blob_id);
+        row.encrypted_metadata = self.encrypted_metadata;
     }
 }
 
@@ -70,7 +58,25 @@ fn resources(id: &str, path: Option<&str>) -> Resources {
 }
 
 #[allow(async_fn_in_trait)]
-pub trait Entries: Storage {
+pub(super) trait Entries {
+    type Error;
+    async fn dirty(&self, id: &str) -> Result<Option<crate::store::Mutation>, Self::Error>;
+    async fn status(
+        &self,
+        original: crate::store::Mutation,
+        patch: Status,
+    ) -> Result<(), Self::Error>;
+
+    async fn current(
+        &self,
+        request: &Request,
+    ) -> Result<Option<crate::store::Mutation>, Self::Error> {
+        Ok(self.dirty(&request.entry_id).await?.filter(|m| {
+            m.entry_id == request.entry_id
+                && m.mutation_id == request.mutation_id
+                && m.base_revision == request.mutation.base_revision
+        }))
+    }
     async fn local_at(&self, path: &str) -> Result<Option<Row>, Self::Error>;
     async fn locals(&self) -> Result<Vec<Row>, Self::Error>;
     async fn local(&self, id: &str) -> Result<Option<Row>, Self::Error>;
@@ -82,7 +88,7 @@ pub trait Entries: Storage {
     async fn replace(
         &self,
         id: &str,
-        original: Self::Original,
+        original: crate::store::Mutation,
         patch: Replacement,
         local: Option<Row>,
     ) -> Result<(), Self::Error>;
@@ -91,8 +97,6 @@ pub trait Entries: Storage {
 #[allow(async_fn_in_trait)]
 pub trait Files {
     type Error;
-    fn device(&self, path: &str) -> Result<bool, Self::Error>;
-    async fn excluded(&self, path: &str) -> Result<bool, Self::Error>;
     async fn hidden(&self, path: &str) -> Result<bool, Self::Error>;
     async fn same(&self, a: &str, b: &str) -> Result<bool, Self::Error>;
     async fn lookup(&self, path: &str) -> Result<Option<String>, Self::Error>;
@@ -110,19 +114,15 @@ pub trait Files {
     fn rejected(&self, error: &ServerRejection) -> Self::Error;
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct Sizes {
-    pub stored_bytes: u64,
-    pub plaintext_bytes: f64,
-}
-
-/// Recheck the operation after waiting for locks or host I/O, before a new write.
-pub trait Guard<E> {
+#[allow(async_fn_in_trait)]
+pub trait FilePolicy<E> {
+    fn excludes_device(&self, path: &str) -> Result<bool, E>;
+    async fn excludes_alias(&self, path: &str) -> Result<bool, E>;
+    /// Recheck the operation after waiting for locks or host I/O, before a new write.
     fn check_push(&self) -> Result<(), E>;
 }
-pub struct Workspace<'a, S: Storage, O, V, W> {
-    pub guard: &'a dyn Guard<S::Error>,
+pub(super) struct Workspace<'a, S: Entries, O, V, W, P> {
+    pub policy: &'a P,
     pub writer: &'a W,
     pub state: &'a Coordinator,
     pub owners: &'a O,
@@ -132,14 +132,14 @@ pub struct Workspace<'a, S: Storage, O, V, W> {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum UploadResult {
-    Ready,
+pub enum UploadResult<T = ()> {
+    Ready(T),
     Quota,
-    TooLarge { stored_bytes: u64 },
-    Changed { hash: String, sizes: Sizes },
+    TooLarge { stored_bytes: StoredBytes },
+    Changed { hash: String, sizes: WholeV2Sizes },
 }
 
-pub struct Dispatch {
+pub(super) struct Dispatch {
     watch: Watch,
     resources: Resources,
 }
@@ -168,11 +168,12 @@ impl<
     O: coordinator::Store<Error = S::Error>,
     V: Files<Error = S::Error>,
     W: Writer<Error = S::Error>,
-> Workspace<'_, S, O, V, W>
+    P: FilePolicy<S::Error>,
+> Workspace<'_, S, O, V, W, P>
 {
     pub async fn open(&self, input: &Input, check_hidden: bool) -> Result<Open, S::Error> {
         let path = &input.path;
-        if self.files.device(path)? || self.files.excluded(path).await? {
+        if self.policy.excludes_device(path)? || self.policy.excludes_alias(path).await? {
             return Ok(Open::Deferred);
         }
         if check_hidden {
@@ -191,7 +192,7 @@ impl<
                 std::iter::once(path.as_str()).chain(remote.as_deref().filter(|p| *p != path))
             {
                 if !candidate.is_empty() && self.files.hidden(candidate).await? {
-                    self.guard.check_push()?;
+                    self.policy.check_push()?;
                     self.store.clear_dirty(&request.mutation_id).await?;
                     self.store.clear_local(id).await?;
                     return Ok(Open::Deferred);
@@ -205,9 +206,9 @@ impl<
         &self,
         input: &Input,
         stat: Stat,
-        bytes: u64,
-    ) -> Result<Option<u64>, S::Error> {
-        if super::blocked::fits(self.limit, Some(bytes)) {
+        bytes: StoredBytes,
+    ) -> Result<Option<StoredBytes>, S::Error> {
+        if sync_content::upload::fits(self.limit, Some(bytes)) {
             return Ok(None);
         }
         let local = self.store.local(&input.request.entry_id).await?;
@@ -217,24 +218,21 @@ impl<
         Ok((cached.is_some() && cached == input.request.mutation.hash.as_deref()).then_some(bytes))
     }
 
-    pub async fn block(&self, request: &Request, bytes: Option<u64>) -> Result<bool, S::Error> {
+    pub async fn block(&self, request: &Request, block: UploadBlock) -> Result<bool, S::Error> {
         let _guard = self
             .state
             .request(resources(&request.entry_id, None), None)
             .resolve(self.owners)
             .await?;
         if let Some(row) = self.store.current(request).await? {
-            self.guard.check_push()?;
+            self.policy.check_push()?;
+            let bytes = block.stored_bytes();
             self.store
                 .status(
                     row,
                     Status {
-                        status: "blocked",
-                        blocked_reason: Some(if bytes.is_some() {
-                            Reason::FileTooLarge
-                        } else {
-                            Reason::IncompatiblePath
-                        }),
+                        status: crate::store::Status::Blocked,
+                        blocked_reason: block.reason(),
                         blocked_encrypted_size_bytes: bytes,
                         blocked_max_file_size_bytes: bytes
                             .and((self.limit != 0).then_some(self.limit)),
@@ -251,12 +249,13 @@ impl<
     pub async fn stage(
         &self,
         input: &Input,
-        upload: impl Future<Output = Result<UploadResult, S::Error>>,
+        upload: impl Future<Output = Result<UploadResult<PublicationProof>, S::Error>>,
+        ready: impl FnOnce(PublicationProof) -> ReadyContent,
         release: impl FnOnce(),
     ) -> Result<Staged, S::Error> {
         let watch = self.state.watch();
         let result = match upload.await {
-            Ok(UploadResult::Ready) => return Ok(Staged::Ready),
+            Ok(UploadResult::Ready(proof)) => return Ok(Staged::Ready(ready(proof))),
             Ok(UploadResult::Quota) => Ok(Staged::Quota),
             Ok(UploadResult::TooLarge { stored_bytes }) => Ok(Staged::TooLarge { stored_bytes }),
             Ok(UploadResult::Changed { hash, sizes }) => {
@@ -276,7 +275,7 @@ impl<
         watch: &Watch,
         input: &Input,
         hash: String,
-        sizes: Sizes,
+        sizes: WholeV2Sizes,
     ) -> Result<Staged, S::Error> {
         let id = &input.request.entry_id;
         let path = &input.path;
@@ -321,23 +320,22 @@ impl<
             None,
         )
         .await?;
-        update.local.local_size = Some(sizes.plaintext_bytes);
-        let blocked = !super::blocked::fits(self.limit, Some(sizes.stored_bytes));
-        if blocked {
+        update.local.local_size = Some(sizes.logical().0);
+        let outcome = if sync_content::upload::fits(self.limit, Some(sizes.stored())) {
+            Staged::Retry
+        } else {
+            let reason = Reason::FileTooLarge;
             update.dirty.blocked = Some(mutation::Blocked {
-                status: "blocked",
-                blocked_reason: "file_too_large",
-                blocked_encrypted_size_bytes: sizes.stored_bytes,
+                status: mutation::Status::Blocked,
+                blocked_reason: reason,
+                blocked_encrypted_size_bytes: sizes.stored().0,
                 blocked_max_file_size_bytes: self.limit,
             });
-        }
-        self.guard.check_push()?;
+            Staged::Blocked(reason)
+        };
+        self.policy.check_push()?;
         self.store.apply(update.into()).await?;
-        Ok(if blocked {
-            Staged::Blocked
-        } else {
-            Staged::Retry
-        })
+        Ok(outcome)
     }
 
     async fn delete_owner(
@@ -411,7 +409,7 @@ impl<
             if reason.is_some() {
                 continue;
             }
-            if self.files.excluded(&file.path).await? {
+            if self.policy.excludes_alias(&file.path).await? {
                 *reason = Some(Deferral::Excluded);
             } else if file.request.mutation.op == Operation::Delete {
                 keys.entries.push(file.request.entry_id.clone());
@@ -455,16 +453,9 @@ impl<
             // and change the local reference only if it still names that file.
             let mutation_id = self.writer.uuid()?;
             let blob_id = self.writer.uuid()?;
-            let context = Context {
-                entry_id: id,
-                revision: mutation
-                    .base_revision
-                    .checked_add(1)
-                    .filter(|r| *r <= super::ports::MAX_SAFE_REVISION)
-                    .ok_or_else(|| W::invalid("Invalid push revision"))?,
-                op: mutation.op,
-                blob_id: Some(&blob_id),
-            };
+            let context = Context::pending(id, mutation.op, Some(&blob_id), mutation.base_revision)
+                .filter(|ctx| ctx.revision <= crate::MAX_SAFE_INTEGER)
+                .ok_or_else(|| W::invalid("Invalid push revision"))?;
             let encrypted_metadata = self
                 .writer
                 .encrypt(path, mutation.hash.as_deref(), context)
@@ -477,7 +468,7 @@ impl<
             if let Some(row) = &mut local {
                 row.blob_id = Some(blob_id.clone());
             }
-            self.guard.check_push()?;
+            self.policy.check_push()?;
             self.store
                 .replace(
                     id,
@@ -495,7 +486,7 @@ impl<
         if current.is_none() {
             return Err(self.files.rejected(error));
         }
-        self.guard.check_push()?;
+        self.policy.check_push()?;
         let copy = if matches!(action, Action::Copy) {
             Some(self.files.copy(path).await?)
         } else {

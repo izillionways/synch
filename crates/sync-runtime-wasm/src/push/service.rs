@@ -1,7 +1,7 @@
-use super::{decode, encode, files::Vault, upload::JsUploads};
+use super::{decode, encode, upload::JsUploads};
 use crate::{connection::Socket, local, operations::Store};
 use js_sys::Promise;
-use serde_json::Value;
+use sync_runtime::Operation;
 use sync_runtime::diagnostics::files::FileStatus;
 
 use sync_runtime::local::Stat;
@@ -56,14 +56,9 @@ struct Adapter<'a> {
 
     owners: crate::coordinator::Owners,
     store: Store,
-    files: Vault,
+    io: Io,
     uploads: JsUploads,
     socket: &'a Socket,
-}
-impl Adapter<'_> {
-    fn io(&self) -> &Io {
-        &self.files.io
-    }
 }
 
 impl sync_runtime::push::adapter::Host for Adapter<'_> {
@@ -71,7 +66,7 @@ impl sync_runtime::push::adapter::Host for Adapter<'_> {
     type Uploads = JsUploads;
     type Store = crate::store::Tables;
     type Owners = crate::coordinator::Owners;
-    type Files = Vault;
+    type Files = Io;
     type Writer = local::Io;
     fn writer(&self) -> &Self::Writer {
         &self.writer
@@ -83,44 +78,46 @@ impl sync_runtime::push::adapter::Host for Adapter<'_> {
         &self.store
     }
     fn files(&self) -> &Self::Files {
-        &self.files
+        &self.io
     }
     fn uploads(&self) -> &JsUploads {
         &self.uploads
     }
     fn check_hidden(&self) -> bool {
-        self.io().check_hidden()
+        self.io.check_hidden()
     }
     async fn stat(&self, path: &str) -> Result<Option<Stat>, JsValue> {
-        decode(&self.io().stat(path).await?)
+        decode(&self.io.stat(path).await?)
     }
     async fn file_size(&self, path: &str) -> Result<Option<f64>, JsValue> {
-        decode(&self.io().file_size(path).await?)
+        decode(&self.io.file_size(path).await?)
     }
     fn transfer(
         &self,
         path: &str,
         size: Option<f64>,
-    ) -> Result<<JsUploads as sync_platform::Content>::Transfer, JsValue> {
-        Ok(self.io().upload_log().transfer(path, size))
+    ) -> Result<<JsUploads as sync_content::ports::Stages<JsValue>>::Transfer, JsValue> {
+        Ok(self.io.upload_log().transfer(path, size))
     }
-    fn event(&self, operation: &Value, path: &str, status: FileStatus<'_>) -> Result<(), JsValue> {
-        self.io().upload_log().event(operation, path, status)
+    fn event(
+        &self,
+        operation: Operation,
+        path: &str,
+        status: FileStatus<'_>,
+    ) -> Result<(), JsValue> {
+        self.io.upload_log().event(operation, path, status)
     }
     fn delay(&self, ms: u32) -> std::pin::Pin<Box<dyn Future<Output = ()> + '_>> {
-        let timer = PendingTimer(self.io().timer(ms));
+        let timer = PendingTimer(self.io.timer(ms));
         Box::pin(async move {
             let _ = JsFuture::from(timer.0.done()).await;
         })
     }
-    async fn reconcile(&self) -> Result<(), JsValue> {
-        self.runtime.clone().reconcile()?.await.map(drop)
-    }
     fn stalled(&self) -> JsValue {
-        self.io().stalled()
+        self.io.stalled()
     }
     type Payload = JsValue;
-    fn encode(&self, rows: Vec<Value>) -> Result<JsValue, JsValue> {
+    fn encode(&self, rows: &[commit::WireMutation<'_>]) -> Result<JsValue, JsValue> {
         encode(&rows)
     }
     async fn send(&self, payload: JsValue) -> Result<Vec<commit::Reply>, JsValue> {
@@ -128,7 +125,7 @@ impl sync_runtime::push::adapter::Host for Adapter<'_> {
             .socket
             .request(SocketRequest::CommitMany, payload)
             .await?;
-        decode(&crate::platform::get(&reply, "results")?)
+        Ok(decode::<commit::BatchReply>(&reply)?.results)
     }
 
     fn notify_blocked(&self) -> Result<(), JsValue> {
@@ -166,7 +163,7 @@ impl Io {
             store.clone().into(),
             &runtime.live.budget,
         );
-        let context = runtime.live.upload_content(vault, policy.clone())?;
+        let context = runtime.live.upload_content(vault, policy)?;
         let uploads = JsUploads {
             js: self.clone(),
             cipher: writer.cipher()?,
@@ -176,7 +173,7 @@ impl Io {
             writer,
             runtime,
             owners: runtime.io.owners(&store),
-            files: Vault::new(self.clone(), policy),
+            io: self.clone(),
             store,
             uploads,
             socket,

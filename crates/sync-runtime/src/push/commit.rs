@@ -4,59 +4,58 @@ use crate::{
     push::run::{Accepted, PushRun, Rejected},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
-use super::ports::MAX_SAFE_REVISION as MAX_SAFE_INTEGER;
+use super::uploads::{PublicationProof, ReadyContent};
+use crate::MAX_SAFE_INTEGER;
+use sync_content::ContentRef;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Request {
+pub(crate) struct Request {
     pub(super) mutation_id: String,
     pub(super) entry_id: String,
     #[serde(flatten)]
     pub(super) mutation: Mutation,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Reply {
-    mutation_id: String,
-    entry_id: String,
-    #[serde(flatten)]
-    outcome: Outcome,
+/// Only this checked request can be serialized for publication. Whole v2
+/// consumes the proof locally and sends the original authenticated fields.
+pub(super) struct Publication(Box<Request>);
+
+impl Publication {
+    pub(super) fn new(
+        request: Box<Request>,
+        ready: Option<ReadyContent>,
+    ) -> Result<Self, &'static str> {
+        let mutation = &request.mutation;
+        match (mutation.op, ready) {
+            (Operation::Delete, None) if mutation.blob_id.is_none() && mutation.hash.is_none() => {}
+            (Operation::Upsert, Some(content)) => {
+                let ContentRef::WholeV2(id) = &content.reference;
+                if request.mutation_id != content.mutation_id
+                    || request.entry_id != content.entry_id
+                    || mutation.base_revision != content.base_revision
+                    || mutation.blob_id.as_ref() != Some(id)
+                    || mutation.hash.as_ref() != Some(&content.hash)
+                    || mutation.references_base()
+                        != (content.proof == PublicationProof::CommittedBase)
+                {
+                    return Err("Staged content does not match the pending mutation.");
+                }
+            }
+            _ => return Err("Invalid content for push operation."),
+        }
+        Ok(Self(request))
+    }
+
+    pub(super) fn request(&self) -> &Request {
+        &self.0
+    }
 }
 
-// Read only fields relevant to this status. Invalid numbers stay untrusted
-// until the complete batch has been matched against its original requests.
-#[derive(Deserialize)]
-#[serde(
-    tag = "status",
-    rename_all = "lowercase",
-    rename_all_fields = "camelCase"
-)]
-enum Outcome {
-    Accepted {
-        #[serde(default)]
-        revision: Value,
-        #[serde(default)]
-        cursor: Value,
-    },
-    Rejected {
-        #[serde(default)]
-        code: Value,
-        #[serde(default)]
-        message: Value,
-        #[serde(default)]
-        expected_base_revision: Value,
-        #[serde(default)]
-        received_base_revision: Value,
-        #[serde(default)]
-        details: Value,
-    },
-    #[serde(other)]
-    Invalid,
-}
+mod wire;
+pub use wire::{BatchReply, Reply, WireMutation};
 
 #[derive(Debug, Default)]
 pub struct ServerRejection {
@@ -64,15 +63,8 @@ pub struct ServerRejection {
     pub message: String,
 }
 
-// Never coerce a string or an unsafe revision into a write or conflict decision.
-// Only absent or null top-level fields fall back to the older nested format.
-fn revision(value: &Value, nested: &Value) -> Option<u64> {
-    let value = if value.is_null() { nested } else { value };
-    value.as_u64().filter(|n| *n <= MAX_SAFE_INTEGER)
-}
-
 #[derive(Default)]
-pub struct Receipt {
+pub(super) struct Receipt {
     effects: Effects,
     repairs: VecDeque<Repair>,
     accepted: Vec<Accepted>,
@@ -95,7 +87,7 @@ pub(super) struct RepairEffect {
 
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-pub enum Action {
+pub(crate) enum Action {
     Stale,
     Replace,
     Copy,
@@ -162,39 +154,17 @@ impl Receipt {
 
 /// Validate the entire reply before the host releases any staged blob or
 /// changes local state. Return indices in request order, even on replay.
-pub fn match_results(batch: Vec<Request>, results: Vec<Reply>) -> Result<Receipt, String> {
-    let mut by_id = HashMap::new();
-    for result in results {
-        if by_id.insert(result.mutation_id.clone(), result).is_some() {
-            return Err("Duplicate push commit result.".into());
-        }
-    }
+pub(super) fn match_results(batch: Vec<Request>, results: Vec<Reply>) -> Result<Receipt, String> {
+    let decisions = wire::validate(&batch, results)?;
     let mut receipt = Receipt::default();
-    for item in batch {
-        let result = by_id
-            .remove(&item.mutation_id)
-            .ok_or_else(|| format!("Commit batch did not include {}.", item.mutation_id))?;
-        if result.entry_id != item.entry_id {
-            return Err("Push commit result belongs to another entry.".into());
-        }
+    for (item, decision) in batch.into_iter().zip(decisions) {
         let deleted = item.mutation.op == Operation::Delete;
         let base_revision = item.mutation.base_revision;
         let blob_id = item.mutation.blob_id.clone();
         let position = receipt.effects.revisions.len();
-        match result.outcome {
-            Outcome::Accepted { revision, cursor } => {
-                let revision = revision.as_u64();
-                // The encrypted metadata authenticates exactly the next revision.
-                if item.mutation.base_revision >= MAX_SAFE_INTEGER
-                    || revision != Some(item.mutation.base_revision + 1)
-                {
-                    return Err("Invalid accepted push revision.".into());
-                }
-                let cursor = cursor
-                    .as_u64()
-                    .filter(|n| *n <= MAX_SAFE_INTEGER)
-                    .ok_or("Invalid accepted push cursor.")?;
-                receipt.effects.revisions.push(revision);
+        match decision {
+            wire::Decision::Accepted { revision, cursor } => {
+                receipt.effects.revisions.push(Some(revision));
                 receipt.accepted.push(Accepted {
                     entry_id: item.entry_id,
                     cursor,
@@ -204,22 +174,16 @@ pub fn match_results(batch: Vec<Request>, results: Vec<Reply>) -> Result<Receipt
                     receipt.effects.forget.extend(blob_id);
                 }
             }
-            Outcome::Rejected {
-                code,
-                message,
-                expected_base_revision,
-                received_base_revision,
-                details,
+            wire::Decision::Rejected {
+                error,
+                expected,
+                received,
             } => {
-                let error = ServerRejection {
-                    code: code.as_str().ok_or("Invalid push commit result.")?.into(),
-                    message: message.as_str().unwrap_or_default().into(),
-                };
                 let rejection = rejection(RejectionInput {
                     mutation: item.mutation,
                     code: error.code.clone(),
-                    expected: revision(&expected_base_revision, &details["expectedBaseRevision"]),
-                    received: revision(&received_base_revision, &details["receivedBaseRevision"]),
+                    expected,
+                    received,
                 });
                 if matches!(rejection, Rejection::ReplaceBase | Rejection::ForgetAndFail) {
                     receipt.effects.forget.extend(blob_id);
@@ -243,18 +207,14 @@ pub fn match_results(batch: Vec<Request>, results: Vec<Reply>) -> Result<Receipt
                     base_revision,
                 });
             }
-            Outcome::Invalid => return Err("Invalid push commit result.".into()),
         }
-    }
-    if !by_id.is_empty() {
-        return Err("Unexpected push commit result.".into());
     }
     Ok(receipt)
 }
 
 /// A rename may reuse the deleted path. Only a different tracked owner makes
 /// it safe to send a deletion while a file is present there.
-pub fn verify_delete(
+pub(super) fn verify_delete(
     current: bool,
     present: bool,
     different_owner: bool,

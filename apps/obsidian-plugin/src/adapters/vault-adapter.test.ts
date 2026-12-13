@@ -1,4 +1,6 @@
 import { DEFAULT_SYNC_FILE_RULES } from "@synch/sync-runtime/rules";
+import { SyncStateChangedError } from "@synch/sync-runtime/vault";
+import { TFile } from "obsidian";
 import { describe, expect, it, vi } from "vitest";
 
 import { createTestPlugin } from "../test-support/test-plugin";
@@ -189,5 +191,46 @@ describe("ObsidianSyncVaultAdapter", () => {
     await expect(files[0]?.readBytes()).resolves.toEqual(
       new TextEncoder().encode("hidden"),
     );
+  });
+
+  it("rejects a moved indexed file even when its hidden path has a replacement", async () => {
+    const plugin = createTestPlugin();
+    const vault = plugin.app.vault;
+    const indexed = Object.assign(new TFile(), {
+      path: ".assets/note.md", stat: { size: 3, mtime: 1, ctime: 1 },
+    });
+    vi.spyOn(vault, "getFiles").mockReturnValue([indexed]);
+    vault.readBinary = file => vault.adapter.readBinary(file.path);
+    const adapter = new ObsidianSyncVaultAdapter(plugin, () => ({
+      ...DEFAULT_SYNC_FILE_RULES, includedHiddenFolders: [".assets"],
+    }));
+    await adapter.mkdir(".assets");
+    await adapter.writeText(indexed.path, "one");
+
+    const files = await adapter.listFiles();
+    expect(files.map(file => file.path)).toEqual([".assets/note.md"]);
+    await adapter.rename(indexed.path, "moved.md");
+    indexed.path = "moved.md";
+    await adapter.writeText(indexed.path, "new");
+    await adapter.writeText(".assets/note.md", "two");
+    const read = vi.spyOn(vault, "readBinary");
+    await expect(files[0].readBytes()).rejects.toBeInstanceOf(SyncStateChangedError);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("invalidates a scan when a file moves during a read (success: %s)", async success => {
+    const { plugin, adapter } = createAdapter();
+    const indexed = Object.assign(new TFile(), {
+      path: "note.md", stat: { size: 3, mtime: 1, ctime: 1 },
+    });
+    vi.spyOn(plugin.app.vault, "getFiles").mockReturnValue([indexed]);
+    plugin.app.vault.readBinary = async () => {
+      await Promise.resolve();
+      indexed.path = "moved.md";
+      if (!success) throw new Error("File moved");
+      return new ArrayBuffer(3);
+    };
+    const [listed] = await adapter.listFiles();
+    await expect(listed.readBytes()).rejects.toBeInstanceOf(SyncStateChangedError);
   });
 });

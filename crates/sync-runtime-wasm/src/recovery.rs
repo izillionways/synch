@@ -3,7 +3,6 @@
 
 use crate::platform::*;
 use js_sys::{Error, Promise};
-use serde::de::DeserializeOwned;
 use sync_runtime::vault;
 use sync_runtime::{
     crypto::Cipher,
@@ -14,7 +13,7 @@ use sync_runtime::{
         },
     },
     rules::LocalTime,
-    store::{Op, Query},
+    store::{Op, read},
 };
 use wasm_bindgen::prelude::*;
 
@@ -86,14 +85,14 @@ fn optional(value: JsValue) -> Result<Option<JsBytes>, JsValue> {
 pub struct RecoveryContext<'a> {
     policy: &'a crate::rules::Policy,
     check: sync_runtime::pull::Check<'a, JsValue>,
-    tables: Store,
+    tables: &'a Store,
 }
 pub type JsRecovery<'a> = Platform<RecoveryHost, RecoveryContext<'a>>;
 
 impl<'a> JsRecovery<'a> {
     pub(crate) fn new(
         js: RecoveryHost,
-        store: Store,
+        store: &'a Store,
         policy: &'a crate::rules::Policy,
         check: sync_runtime::pull::Check<'a, JsValue>,
     ) -> Result<Self, JsValue> {
@@ -261,7 +260,10 @@ impl Host for JsRecovery<'_> {
         Ok(self.context.policy.excludes_recovery(path).await?
             || Primitives::hidden(self.js.as_ref(), path).await?)
     }
-    async fn query<T: DeserializeOwned>(&self, query: Query) -> Result<T, JsValue> {
+    async fn local_at(&self, path: &str) -> Result<Option<sync_runtime::mutation::Row>, JsValue> {
+        self.context.tables.local_at(path).await
+    }
+    async fn query<Q: read::Read>(&self, query: Q) -> Result<Q::Output, JsValue> {
         self.context.tables.query(query).await
     }
     fn queued(&self) -> Result<(), JsValue> {
@@ -269,18 +271,20 @@ impl Host for JsRecovery<'_> {
     }
 }
 
-impl sync_runtime::application::JournalSource<Store, crate::scheduler::Run> for RecoveryHost {
-    type Owners = crate::coordinator::Owners;
-    type Journal<'a> = JsRecovery<'a>;
-    fn owners(host: &crate::scheduler::Run, store: &Store) -> Self::Owners {
+impl sync_runtime::application::JournalSource<crate::scheduler::Run> for RecoveryHost {
+    type Store = Store;
+    fn owners(
+        host: &crate::scheduler::Run,
+        store: &Store,
+    ) -> impl sync_runtime::coordinator::Store<Error = JsValue> {
         host.io.owners(store)
     }
     fn open<'a>(
         self,
-        store: Store,
+        store: &'a Store,
         policy: &'a crate::rules::Policy,
         check: sync_runtime::pull::Check<'a, JsValue>,
-    ) -> Result<JsRecovery<'a>, JsValue> {
+    ) -> Result<impl Host<Error = JsValue> + 'a, JsValue> {
         JsRecovery::new(self, store, policy, check)
     }
 }

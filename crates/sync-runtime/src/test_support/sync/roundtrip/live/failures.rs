@@ -12,8 +12,8 @@ fn terminal_sync_errors_preserve_pending_edits_until_explicit_restart() {
             let (a, b) = pair();
             a.engine.start(&a).await.unwrap();
             a.finish_connection().await.unwrap();
-            a.live.events.take();
             a.edit(PATH, "pending").await;
+            a.live.events.take();
             let id = a.entry_id(PATH).await;
             let pending = a.disk().state(&id)["dirty"].clone();
             let expected = if during_pull {
@@ -91,19 +91,19 @@ fn excluding_a_download_in_flight_retries_without_installing_or_fetching_it_agai
         let (a, b) = pair();
         b.sync().await.unwrap();
         a.publish("paper.pdf", "remote").await;
-        b.vault.download.close();
+        b.vault.gates.download.close();
         let mut pull = Box::pin(b.engine.core.scheduler.request_pull(&b));
         assert!(pull.as_mut().now_or_never().is_none());
         b.select(selection::DeviceRules::WithoutPdf);
-        b.vault.download.open();
+        b.vault.gates.download.open();
         pull.await.unwrap();
         assert!(b.live.errors.borrow().is_empty());
         assert_eq!(b.cursor(), 0);
         assert_eq!(b.disk().text("paper.pdf"), None);
         b.retry_after(1000.).await;
         assert_eq!(b.cursor(), 1);
-        assert_eq!(b.vault.downloads.borrow().len(), 1);
-        assert_eq!(b.vault.markers.borrow()[0].revision, 1);
+        assert_eq!(b.vault.trace.downloads.borrow().len(), 1);
+        assert_eq!(b.vault.selection.markers.borrow()[0].revision, 1);
         assert_eq!(b.disk().text("paper.pdf"), None);
     }
     .now_or_never()
@@ -158,9 +158,9 @@ fn quota_stops_once_and_leaves_the_whole_batch_ready_for_restart() {
     async {
         let (a, b) = pair();
         a.sync().await.unwrap();
-        a.live.events.take();
         a.edit("one.md", "one").await;
         a.edit("two.md", "two").await;
+        a.live.events.take();
         let ids = [a.entry_id("one.md").await, a.entry_id("two.md").await];
         let pending = || ids.each_ref().map(|id| a.disk().state(id)["dirty"].clone());
         let before = pending();
@@ -214,6 +214,7 @@ fn paused_credentials_stop_retries_and_leave_edits_for_explicit_restart() {
     async {
         let (a, b) = pair();
         a.edit(PATH, "pending").await;
+        a.live.events.take();
         a.live.fail_credentials.set(Some("paused"));
         a.engine.start(&a).await.unwrap();
         a.engine.core.scheduler.notify_local(&a).unwrap();

@@ -1,17 +1,9 @@
-use super::{Batch, Content, Entry, Plan, Row, unique};
+use super::{Batch, Entry, Plan, Row, unique};
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct OtherEntry {
     pub item: Entry,
     pub existing: Option<Row>,
-}
-
-impl Row {
-    fn live_path(&self) -> Option<&str> {
-        self.path
-            .as_deref()
-            .filter(|path| !self.deleted && !path.is_empty())
-    }
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -23,18 +15,16 @@ enum Resource<'a> {
 impl Plan {
     fn resources(&self) -> Vec<Resource<'_>> {
         use Resource::*;
-        let adopted = self.adopted.as_ref().map(|a| &a.entry);
-        let displaced = self.displaced.as_ref();
+        let previous = self.placement.previous_owner();
         let mut keys = vec![Entry(self.item.id())];
-        for owner in [adopted, displaced].into_iter().flatten() {
+        if let Some(owner) = previous {
             keys.push(Entry(&owner.entry_id))
         }
         for path in [
-            self.path.as_deref(),
+            self.path(),
             self.existing.as_ref().and_then(|r| r.path.as_deref()),
             Some(&self.item.metadata.path),
-            adopted.and_then(|r| r.path.as_deref()),
-            displaced.and_then(|r| r.path.as_deref()),
+            previous.and_then(|r| r.path.as_deref()),
         ]
         .into_iter()
         .flatten()
@@ -68,7 +58,7 @@ fn root(parent: &mut [usize], mut index: usize) -> usize {
 
 // Connect all shared paths and store identities before assigning any writes.
 // The first occurrence of a component determines its application order.
-fn components(keys: Vec<Vec<Resource<'_>>>, dirty_count: usize) -> (Vec<Batch>, Vec<usize>) {
+fn components(keys: Vec<Vec<Resource<'_>>>) -> (Vec<Batch>, Vec<usize>) {
     let mut parent: Vec<_> = (0..keys.len()).collect();
     let mut owners = HashMap::new();
     for (i, resources) in keys.iter().enumerate() {
@@ -88,20 +78,14 @@ fn components(keys: Vec<Vec<Resource<'_>>>, dirty_count: usize) -> (Vec<Batch>, 
             groups.len() - 1
         });
         indices.push(position);
-        let locks = &mut groups[position].locks;
+        let reads = &mut groups[position].dependencies;
         for key in resources {
             if !seen.insert(key) {
                 continue;
             }
             match key {
-                Resource::Entry(id) => {
-                    locks.entry_ids.push(id.into());
-                    // Skipped rows come last and never mutate dirty entries.
-                    if i < dirty_count {
-                        locks.dirty_entry_ids.push(id.into())
-                    }
-                }
-                Resource::Path(path) => locks.paths.push(path.into()),
+                Resource::Entry(id) => reads.entries.push(id.into()),
+                Resource::Path(path) => reads.paths.push(path.into()),
             }
         }
     }
@@ -125,17 +109,20 @@ pub(super) fn group_applications(
             keys
         })
         .collect();
-    let (mut groups, indices) = components(keys, plans.len() + superseded.len());
+    let (mut groups, indices) = components(keys);
     let mut positions = indices.into_iter();
     let mut claimed = HashSet::new();
-    for (mut plan, index) in plans.into_iter().zip(&mut positions) {
+    for (plan, index) in plans.into_iter().zip(&mut positions) {
         let batch = &mut groups[index];
-        let old = plan.existing.as_ref().and_then(Row::live_path);
-        let target = plan.path.as_deref();
+        let old = plan.old_path();
+        let target = plan.path();
         if let Some(path) = target {
             claimed.insert(path.to_owned());
         }
-        let adopted = plan.adopted.as_ref().and_then(|a| a.entry.path.as_deref());
+        let adopted = plan
+            .placement
+            .adopted()
+            .and_then(|a| a.entry.path.as_deref());
         if !read_only {
             batch.snapshot.extend(
                 [target, old, adopted]
@@ -144,14 +131,9 @@ pub(super) fn group_applications(
                     .map(str::to_owned),
             )
         }
-        // A tombstone's historical path may already belong to another entry.
-        let remove = old.filter(|path| plan.movement.is_none() && Some(*path) != target);
-        if let Some(path) = remove {
+        if let Some(path) = plan.removal() {
             batch.remove.push(path.into())
         }
-        plan.content = plan.content(read_only, remove.is_some());
-        plan.cache_base = matches!(plan.content, Content::Adopt | Content::Download)
-            && target.is_some_and(crate::rules::auto_merge);
         batch.plans.push(plan);
     }
     for (entry, index) in superseded.into_iter().zip(&mut positions) {

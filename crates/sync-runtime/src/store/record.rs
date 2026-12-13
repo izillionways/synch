@@ -1,15 +1,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::rows::{BaseRow, RemoteRow, StateInput};
-use crate::{Operation, mutation::Row};
+use super::rows::{BaseRow, EntryRow, RemoteRow, StateInput};
+use crate::{
+    Operation,
+    mutation::{BlockedReason, Row},
+};
 
-#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Status {
-    Pending,
-    Blocked,
-}
+pub use crate::mutation::Status;
 
 /// One entry: the remote state, the base for local edits, the local state
 /// and at most one pending mutation. Unknown fields are kept as stored.
@@ -98,6 +96,29 @@ pub struct Mutation {
     pub hash: Option<String>,
     pub encrypted_metadata: String,
     pub created_at: f64,
+}
+
+impl From<&crate::mutation::Dirty> for Mutation {
+    fn from(dirty: &crate::mutation::Dirty) -> Self {
+        let pending = &dirty.pending;
+        let blocked = dirty.blocked.as_ref();
+        Self {
+            mutation_id: dirty.mutation_id.clone(),
+            entry_id: pending.entry_id.clone(),
+            op: pending.op,
+            status: blocked.map(|b| b.status),
+            blocked_reason: blocked.map(|b| b.blocked_reason.as_str().into()),
+            blocked_encrypted_size_bytes: blocked.map(|b| b.blocked_encrypted_size_bytes),
+            blocked_max_file_size_bytes: blocked.map(|b| b.blocked_max_file_size_bytes),
+            base_revision: pending.base_revision,
+            base_blob_id: dirty.base_blob_id.clone(),
+            base_hash: dirty.base_hash.clone(),
+            blob_id: pending.blob_id.clone(),
+            hash: pending.hash.clone(),
+            encrypted_metadata: pending.encrypted_metadata.clone(),
+            created_at: dirty.created_at,
+        }
+    }
 }
 
 impl Mutation {
@@ -259,7 +280,7 @@ impl Record {
             mutation
                 .blocked_reason
                 .clone()
-                .unwrap_or_else(|| "file_too_large".into())
+                .unwrap_or_else(|| BlockedReason::LEGACY.as_str().into())
         });
         self.pending_blocked_encrypted_size_bytes =
             mutation.blocked_encrypted_size_bytes.filter(|_| blocked);
@@ -350,6 +371,34 @@ impl Record {
         self.base_blob_id = self.remote_blob_id.clone();
         self.base_hash = self.remote_hash.clone();
         self.base_deleted = self.remote_deleted;
+    }
+
+    /// Install both sides of an upsert, keeping any local spelling of the path.
+    pub(super) fn from_entry(entry: &EntryRow, local_path: Option<&str>) -> Self {
+        let mut record = Self::empty(entry.entry_id.clone());
+        let remote = RemoteRow {
+            entry_id: entry.entry_id.clone(),
+            path: entry.path.clone(),
+            revision: entry.revision,
+            blob_id: entry.blob_id.clone(),
+            hash: entry.hash.clone(),
+            deleted: entry.deleted,
+            updated_at: entry.updated_at,
+        };
+        record.set_remote(&remote);
+        record.copy_remote_to_base();
+        record.set_local(&Row {
+            entry_id: entry.entry_id.clone(),
+            path: local_path.map(str::to_owned).or_else(|| entry.path.clone()),
+            revision: None,
+            deleted: entry.deleted,
+            blob_id: entry.blob_id.clone(),
+            hash: entry.hash.clone(),
+            updated_at: entry.updated_at,
+            local_mtime: entry.local_mtime,
+            local_size: entry.local_size,
+        });
+        record
     }
 
     /// The record that a state snapshot describes. The base stays as given.

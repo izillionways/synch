@@ -2,9 +2,13 @@ name: Sync E2E
 
 on:
   workflow_call:
+    inputs:
+      ref:
+        type: string
   workflow_dispatch:
   pull_request:
     paths: &sync-inputs
+      - "apps/cli/**"
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -32,12 +36,10 @@ jobs:
   sync-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        runtime: [node, cloudflare]
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v6
         with:
@@ -45,9 +47,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/setup-sync-wasm
-      - run: node scripts/build-sync-wasm.mjs
+        with:
+          build: "true"
       - run: pnpm -C tests/sync-e2e typecheck
       - name: Verify encrypted sync and conflict recovery
         run: pnpm -C tests/sync-e2e test:e2e
-        env:
-          SYNC_E2E_RUNTIME: ${{ matrix.runtime }}

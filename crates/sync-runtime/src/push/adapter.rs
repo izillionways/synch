@@ -2,29 +2,32 @@
 use super::{
     Candidate,
     acceptance::{self, Acknowledgement, ApplyError},
+    blocked::UploadBlock,
     commit,
-    payload::{self, Host as _, Upload as Content},
+    payload::{self, ContentHost as _, Host as _, Upload as Content},
     ports::{MetadataContext, MetadataCrypto},
     prepare,
     service::*,
     storage::{Backend, BatchStore},
     workspace::*,
 };
+use crate::blob::{LogicalBytes, StoredBytes, WholeV2Sizes};
 use crate::{
     FileStatus::{self, *},
-    SessionStore,
+    Operation, SessionStore,
+    local::Stat,
+    mutation::{Context, Writer},
+    store,
 };
-use crate::{local::Stat, mutation::Writer, store::Query};
-use serde_json::Value;
 use std::{
     cell::{OnceCell, RefCell},
     rc::Rc,
 };
-use sync_platform::Content as _;
+use sync_content::ports::{self, Stages as _};
 
 /// Before sending, validate both the attachment and live selection. After
 /// a server commit, persist the reply even if the selection has changed.
-pub(crate) trait Policy<E>: Guard<E> {
+pub(crate) trait Policy<E>: FilePolicy<E> {
     fn should_yield(&self, generation: u64) -> bool;
     fn check_attachment(&self) -> Result<(), E>;
     fn admit_upload(&self, path: &str) -> Result<(), E>;
@@ -54,9 +57,9 @@ struct Drain<'a, H: Host, R, T> {
     changes: super::blocked::Changes,
 }
 impl<H: Host, R: Policy<H::Error>, T: SessionStore<Error = H::Error>> Drain<'_, H, R, T> {
-    fn workspace(&self) -> Workspace<'_, H::Store, H::Owners, H::Files, H::Writer> {
+    fn workspace(&self) -> Workspace<'_, H::Store, H::Owners, H::Files, H::Writer, R> {
         Workspace {
-            guard: &self.policy,
+            policy: &self.policy,
             state: &self.session.state,
             writer: self.host.writer(),
             owners: self.host.owners(),
@@ -72,6 +75,7 @@ pub(crate) async fn drain<H: Host, R: Policy<H::Error>, T: SessionStore<Error = 
     batch: Batch<'_, H::Error>,
     session: Session<'_, T>,
     policy: R,
+    rescan: impl AsyncFn() -> Result<(), H::Error>,
 ) -> Result<PushResult, H::Error> {
     policy.check_push()?;
     let service = PushService::new(cursor, batch.priority, batch.workers);
@@ -84,7 +88,13 @@ pub(crate) async fn drain<H: Host, R: Policy<H::Error>, T: SessionStore<Error = 
         host,
         changes: Default::default(),
     };
-    let result = service.push_pending(&io).await;
+    let result = service
+        .push_pending(&io, async || {
+            io.policy.check_push()?;
+            rescan().await?;
+            io.policy.check_push()
+        })
+        .await;
     io.changes
         .finish(result, || {
             io.policy.check_attachment()?;
@@ -96,7 +106,7 @@ pub(crate) async fn drain<H: Host, R: Policy<H::Error>, T: SessionStore<Error = 
         })
 }
 type Item<H> = Rc<File<<H as Host>::Uploads>>;
-type Transfer<H> = <<H as Host>::Uploads as sync_platform::Content>::Transfer;
+type Transfer<H> = <<H as Host>::Uploads as ports::Stages<<H as Host>::Error>>::Transfer;
 
 /// Platform resources for one push. File buffers stay in the host byte type.
 #[allow(async_fn_in_trait)]
@@ -104,7 +114,7 @@ pub trait Host: Sized {
     type Error;
     type Payload;
     type Uploads: payload::Host<Error = Self::Error> + Clone;
-    type Store: Backend<Error = Self::Error, Bytes = <Self::Uploads as sync_platform::Content>::Bytes>;
+    type Store: Backend<Error = Self::Error, Bytes = <Self::Uploads as ports::Hash>::Bytes>;
     type Owners: crate::coordinator::Store<Error = Self::Error>;
     type Files: Files<Error = Self::Error>;
     type Writer: Writer<Error = Self::Error>;
@@ -121,7 +131,7 @@ pub trait Host: Sized {
     fn transfer(&self, path: &str, size: Option<f64>) -> Result<Transfer<Self>, Self::Error>;
     fn event(
         &self,
-        operation: &Value,
+        operation: Operation,
         path: &str,
         status: FileStatus<'_>,
     ) -> Result<(), Self::Error>;
@@ -131,36 +141,47 @@ pub trait Host: Sized {
     }
 
     fn delay(&self, ms: u32) -> futures_util::future::LocalBoxFuture<'_, ()>;
-    async fn reconcile(&self) -> Result<(), Self::Error>;
 
     fn stalled(&self) -> Self::Error;
-    fn encode(&self, rows: Vec<Value>) -> Result<Self::Payload, Self::Error>;
+    fn encode(&self, rows: &[commit::WireMutation<'_>]) -> Result<Self::Payload, Self::Error>;
     async fn send(&self, payload: Self::Payload) -> Result<Vec<commit::Reply>, Self::Error>;
 }
 struct File<U: payload::Host> {
-    /// The stored mutation. The commit payload copies its exact values.
-    row: Value,
+    request: commit::Request,
+    encrypted_metadata: String,
     input: OnceCell<prepare::Input>,
     /// The plaintext size known before reading, from a stat or the entry.
-    plaintext_bytes: RefCell<Option<f64>>,
+    plaintext_bytes: RefCell<Option<LogicalBytes>>,
     upload: RefCell<Option<Rc<Content<U>>>>,
 }
 impl<U: payload::Host> File<U> {
-    fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, U::Error> {
-        T::deserialize(v).map_err(|_| U::invalid("Invalid push entry data"))
-    }
-    fn candidate(row: Value) -> Result<(Candidate, Rc<Self>), U::Error> {
-        let entry_id = Self::decode(&row["entryId"])?;
-        let blocked = row["status"].as_str() == Some("blocked");
-        Ok((
-            Candidate { entry_id, blocked },
+    fn candidate(row: store::Mutation) -> (Candidate, Rc<Self>) {
+        let candidate = Candidate {
+            entry_id: row.entry_id.clone(),
+            blocked: row.status == Some(store::Status::Blocked),
+        };
+        let request = commit::Request {
+            mutation_id: row.mutation_id,
+            entry_id: row.entry_id,
+            mutation: super::Mutation {
+                op: row.op,
+                base_revision: row.base_revision,
+                blob_id: row.blob_id,
+                hash: row.hash,
+                base_blob_id: row.base_blob_id,
+                base_hash: row.base_hash,
+            },
+        };
+        (
+            candidate,
             Rc::new(Self {
-                row,
+                request,
+                encrypted_metadata: row.encrypted_metadata,
                 input: OnceCell::new(),
                 plaintext_bytes: RefCell::default(),
                 upload: RefCell::default(),
             }),
-        ))
+        )
     }
 
     fn input(&self) -> Result<&prepare::Input, U::Error> {
@@ -169,11 +190,11 @@ impl<U: payload::Host> File<U> {
             .ok_or_else(|| U::invalid("Missing authenticated push metadata"))
     }
 
-    pub fn op(&self) -> &Value {
-        &self.row["op"]
+    fn op(&self) -> Operation {
+        self.request.mutation.op
     }
     /// Diagnostics name the file only after its metadata is authenticated.
-    pub fn path(&self) -> &str {
+    fn path(&self) -> &str {
         self.input
             .get()
             .map_or("<unavailable>", |input| input.path())
@@ -181,24 +202,6 @@ impl<U: payload::Host> File<U> {
 
     fn upload(&self) -> Option<Rc<Content<U>>> {
         self.upload.borrow().clone()
-    }
-
-    fn payload(&self) -> Value {
-        let mut payload = serde_json::Map::new();
-        for key in [
-            "mutationId",
-            "entryId",
-            "op",
-            "baseRevision",
-            "blobId",
-            "encryptedMetadata",
-        ] {
-            payload.insert(
-                key.into(),
-                self.row.get(key).cloned().unwrap_or(Value::Null),
-            );
-        }
-        Value::Object(payload)
     }
 }
 
@@ -211,28 +214,28 @@ impl<H: Host, R: Policy<H::Error>, T: SessionStore<Error = H::Error>> Upload
         H::Uploads::invalid(message)
     }
     async fn authenticate(&self, file: &Item<H>) -> Result<(), H::Error> {
-        let pending: crate::mutation::Pending = File::<H::Uploads>::decode(&file.row)?;
-        let context = pending
-            .context()
-            .ok_or_else(|| Self::invalid("Invalid pending revision"))?;
+        let mutation = &file.request.mutation;
+        let context = Context::pending(
+            &file.request.entry_id,
+            mutation.op,
+            mutation.blob_id.as_deref(),
+            mutation.base_revision,
+        )
+        .ok_or_else(|| Self::invalid("Invalid pending revision"))?;
         let metadata = self
             .host
             .uploads()
             .cipher()
-            .decrypt_metadata(&pending.encrypted_metadata, &context)
+            .decrypt_metadata(&file.encrypted_metadata, &context)
             .await
-            .map_err(crypto_error::<H::Uploads>)?;
-        let input = prepare::Input::new(
-            File::<H::Uploads>::decode(&file.row)?,
-            metadata.path,
-            metadata.hash,
-        );
+            .map_err(|error| error.into_host(H::Uploads::invalid))?;
+        let input = prepare::Input::new(file.request.clone(), metadata.path, metadata.hash);
         file.input
             .set(input)
             .map_err(|_| Self::invalid("Push file opened twice"))
     }
-    fn mutation_id(&self, file: &Item<H>) -> Result<String, H::Error> {
-        File::<H::Uploads>::decode(&file.row["mutationId"])
+    fn mutation_id(&self, file: &Item<H>) -> String {
+        file.request.mutation_id.clone()
     }
     async fn open(&self, file: &Item<H>) -> Result<Open, H::Error> {
         self.host.event(file.op(), file.path(), FileSyncStarted)?;
@@ -240,7 +243,7 @@ impl<H: Host, R: Policy<H::Error>, T: SessionStore<Error = H::Error>> Upload
             .open(file.input()?, self.host.check_hidden())
             .await
     }
-    async fn size(&self, file: &Item<H>) -> Result<Option<u64>, H::Error> {
+    async fn size(&self, file: &Item<H>) -> Result<Option<StoredBytes>, H::Error> {
         let input = file.input()?;
         let path = input.path();
         let stat: Option<Stat> = self.host.stat(path).await?;
@@ -256,36 +259,37 @@ impl<H: Host, R: Policy<H::Error>, T: SessionStore<Error = H::Error>> Upload
                     .and_then(|row| row.local_size),
             },
         };
-        *file.plaintext_bytes.borrow_mut() = plaintext;
+        *file.plaintext_bytes.borrow_mut() = plaintext.map(LogicalBytes);
         let Some(stat) = stat else {
             return Ok(None);
         };
-        let stored = payload::sizes(stat.size).stored_bytes;
+        let stored = WholeV2Sizes::for_upload(LogicalBytes(stat.size)).stored();
         self.workspace().oversized(input, stat, stored).await
     }
-    async fn block(&self, file: &Item<H>, bytes: Option<u64>) -> Result<(), H::Error> {
+    async fn block(&self, file: &Item<H>, block: UploadBlock) -> Result<(), H::Error> {
         if self
             .workspace()
-            .block(file.input()?.request(), bytes)
+            .block(file.input()?.request(), block)
             .await?
         {
             self.changes.record();
         }
         Ok(())
     }
-    async fn stage(&self, file: &Item<H>, reuse: bool, retain: bool) -> Result<Staged, H::Error> {
+    async fn stage(
+        &self,
+        file: &Item<H>,
+        plan: prepare::UploadPlan<'_>,
+    ) -> Result<Staged, H::Error> {
         let input = file.input()?;
-        let missing = || Self::invalid("Missing upload identity");
-        let blob = input.blob_id().ok_or_else(missing)?;
-        let hash = input.hash().ok_or_else(missing)?;
-        let metadata: String = File::<H::Uploads>::decode(&file.row["encryptedMetadata"])?;
         let plaintext_bytes = *file.plaintext_bytes.borrow();
-        let transfer = self.host.transfer(input.path(), plaintext_bytes)?;
+        let transfer = self
+            .host
+            .transfer(plan.path, plaintext_bytes.map(|size| size.0))?;
         let request = payload::Request {
-            path: input.path(),
-            blob_id: blob,
-            hash,
-            metadata: &metadata,
+            path: plan.path,
+            identity: plan.identity,
+            metadata: &file.encrypted_metadata,
             plaintext_bytes,
             limit: self.workspace().limit,
         };
@@ -295,16 +299,21 @@ impl<H: Host, R: Policy<H::Error>, T: SessionStore<Error = H::Error>> Upload
         let staged = self.session.uploads.stage_checked(
             upload.as_ref(),
             &self.session.vault,
-            blob,
-            reuse,
-            retain,
-            || self.policy.admit_upload(input.path()),
+            plan.identity.blob_id(),
+            plan.reuse_base,
+            plan.retain_ciphertext,
+            || self.policy.admit_upload(plan.path),
         );
         let outcome = self
             .workspace()
-            .stage(input, staged, || self.release(file))
+            .stage(
+                input,
+                staged,
+                |proof| upload.ready(&file.request, proof),
+                || self.release(file),
+            )
             .await?;
-        if matches!(outcome, Staged::Blocked) {
+        if matches!(outcome, Staged::Blocked(_)) {
             self.changes.record();
         }
         Ok(outcome)
@@ -337,35 +346,24 @@ impl<H: Host, R: Policy<H::Error>, T: SessionStore<Error = H::Error>> QueueIo
         self.session.store.marked(ids).await
     }
     async fn pending(&self, id: &str) -> Result<Option<(Candidate, Item<H>)>, H::Error> {
-        let row: Option<Value> = self
-            .workspace()
-            .store
-            .query(Query::Dirty(id.into()))
-            .await?;
-        row.map(File::candidate).transpose()
+        Ok(self
+            .host
+            .store()
+            .pending_mutation(id)
+            .await?
+            .map(File::candidate))
     }
     async fn page(
         &self,
         ids: Vec<String>,
         limit: usize,
     ) -> Result<Vec<(Candidate, Item<H>)>, H::Error> {
-        let limit = Some(u32::try_from(limit).unwrap_or(u32::MAX));
-        let rows: Vec<Value> = self
-            .workspace()
-            .store
-            .query(Query::Pending {
-                limit,
-                exclude: ids,
-            })
-            .await?;
-        rows.into_iter().map(File::candidate).collect()
+        let limit = u32::try_from(limit).unwrap_or(u32::MAX);
+        let rows = self.host.store().pending_page(limit, ids).await?;
+        Ok(rows.into_iter().map(File::candidate).collect())
     }
     fn delay(&self, ms: u32) -> std::pin::Pin<Box<dyn Future<Output = ()> + '_>> {
         self.host.delay(ms)
-    }
-    async fn reconcile(&self) -> Result<(), H::Error> {
-        self.policy.check_push()?;
-        self.host.reconcile().await
     }
     async fn still_pending(&self, file: &Item<H>) -> Result<bool, H::Error> {
         Ok(self
@@ -390,35 +388,39 @@ impl<H: Host, R: Policy<H::Error>, T: SessionStore<Error = H::Error>> Commit
     type Verification = Dispatch;
     async fn verify(
         &self,
-        files: &[Item<H>],
+        files: &[Submission<'_, Item<H>>],
     ) -> Result<(Vec<Option<Deferral>>, Dispatch), H::Error> {
         // Start every checkpoint together and drain them all before returning
         // the first error in manifest order.
         let uploads = self.host.uploads();
         let starts = files
             .iter()
-            .filter_map(|file| file.upload())
+            .filter_map(|submission| submission.file.upload())
             .map(|upload| async move { uploads.begin(&upload.transfer, "commit").await });
         for result in futures_util::future::join_all(starts).await {
             result?;
         }
         let inputs = files
             .iter()
-            .map(|f| f.input())
+            .map(|submission| submission.file.input())
             .collect::<Result<Vec<_>, _>>()?;
         self.workspace().verify(&inputs).await
     }
     async fn send(
         &self,
-        files: &[Item<H>],
+        files: &[Submission<'_, Item<H>>],
         dispatch: Dispatch,
     ) -> Result<Vec<commit::Reply>, H::Error> {
-        for file in files {
-            self.policy.admit_upload(file.input()?.path())?;
+        let mut mutations = Vec::with_capacity(files.len());
+        for submission in files {
+            self.policy.admit_upload(submission.file.input()?.path())?;
+            mutations.push(
+                submission
+                    .publication
+                    .wire(&submission.file.encrypted_metadata),
+            );
         }
-        let payload = self
-            .host
-            .encode(files.iter().map(|f| f.payload()).collect())?;
+        let payload = self.host.encode(&mutations)?;
         // Encoding can call back into the host. Validate both the operation and
         // the watched paths immediately before handing the request to transport.
         self.policy.check_push()?;
@@ -510,12 +512,6 @@ impl<H: Host, R: Policy<H::Error>, T: SessionStore<Error = H::Error>> Commit
     }
 }
 
-fn crypto_error<U: payload::Host>(error: crate::crypto::Error<U::Error>) -> U::Error {
-    match error {
-        crate::crypto::Error::Host(e) => e,
-        crate::crypto::Error::Format(m) => U::invalid(&m),
-    }
-}
 struct Metadata<'a, U>(&'a U);
 impl<U: payload::Host> MetadataCrypto for Metadata<'_, U> {
     type Error = U::Error;
@@ -529,6 +525,6 @@ impl<U: payload::Host> MetadataCrypto for Metadata<'_, U> {
             .cipher()
             .rebind_metadata(envelope, &from.context(), &to.context())
             .await
-            .map_err(crypto_error::<U>)
+            .map_err(|error| error.into_host(U::invalid))
     }
 }

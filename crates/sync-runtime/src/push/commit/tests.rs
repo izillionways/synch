@@ -23,6 +23,16 @@ fn receipt(ids: &[&str], results: Vec<Value>) -> Result<Receipt, String> {
 }
 
 #[test]
+fn batch_reply_requires_a_results_array() {
+    let reply: BatchReply =
+        from_value(json!({"cursor": 1, "results": [accepted("a", 1)]})).unwrap();
+    assert_eq!(reply.results.len(), 1);
+    for invalid in [json!({}), json!({"results": null}), json!({"results": {}})] {
+        assert!(from_value::<BatchReply>(invalid).is_err());
+    }
+}
+
+#[test]
 fn rejects_ambiguous_or_unsafe_batches_before_returning_any_effect() {
     let a = accepted("a", 1);
     let mut request = request("a");
@@ -54,6 +64,33 @@ fn rejects_ambiguous_or_unsafe_batches_before_returning_any_effect() {
         b[field] = value;
         assert!(receipt(&["a", "b"], vec![a.clone(), b]).is_err());
     }
+}
+
+#[test]
+fn reordered_replies_match_the_original_entry_and_base_revision() {
+    let mut first = request("a");
+    first["entryId"] = json!("file-1");
+    first["baseRevision"] = json!(0);
+    let mut reply = accepted("a", 10);
+    reply["entryId"] = json!("file-1");
+    reply["revision"] = json!(1);
+
+    let batch = from_value::<Vec<Request>>(json!([first, request("b")])).unwrap();
+    let replies = from_value(json!([accepted("b", 11), reply])).unwrap();
+    let decisions = wire::validate(&batch, replies).unwrap();
+    assert!(matches!(
+        decisions.as_slice(),
+        [
+            wire::Decision::Accepted {
+                revision: 1,
+                cursor: 10
+            },
+            wire::Decision::Accepted {
+                revision: 4,
+                cursor: 11
+            }
+        ]
+    ));
 }
 
 #[test]
@@ -146,4 +183,91 @@ fn malformed_top_level_revisions_cannot_trigger_a_copy_from_nested_details() {
             Action::Fail
         ));
     }
+}
+
+#[test]
+fn only_matching_staged_content_can_be_published() {
+    let queued = || from_value::<Box<Request>>(request("a")).unwrap();
+    let ready = || ReadyContent {
+        mutation_id: "a".into(),
+        entry_id: "a".into(),
+        base_revision: 3,
+        reference: ContentRef::WholeV2("a".into()),
+        hash: "h".into(),
+        proof: PublicationProof::CommittedBase,
+    };
+    let publication = Publication::new(queued(), Some(ready())).unwrap();
+    assert_eq!(
+        serde_json::to_value(publication.wire("sealed")).unwrap(),
+        json!({
+            "mutationId":"a", "entryId":"a", "op":"upsert", "baseRevision":3,
+            "blobId":"a", "encryptedMetadata":"sealed"
+        })
+    );
+    assert!(Publication::new(queued(), None).is_err());
+    for stale in [
+        ReadyContent {
+            entry_id: "other".into(),
+            ..ready()
+        },
+        ReadyContent {
+            base_revision: 2,
+            ..ready()
+        },
+        ReadyContent {
+            mutation_id: "other".into(),
+            ..ready()
+        },
+        ReadyContent {
+            reference: ContentRef::WholeV2("other".into()),
+            ..ready()
+        },
+        ReadyContent {
+            hash: "other".into(),
+            ..ready()
+        },
+        ReadyContent {
+            proof: PublicationProof::Uploaded,
+            ..ready()
+        },
+    ] {
+        assert!(Publication::new(queued(), Some(stale)).is_err());
+    }
+    let mut new_file = queued();
+    new_file.mutation.base_revision = 0;
+    assert!(
+        Publication::new(
+            new_file.clone(),
+            Some(ReadyContent {
+                base_revision: 0,
+                ..ready()
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        Publication::new(
+            new_file,
+            Some(ReadyContent {
+                base_revision: 0,
+                proof: PublicationProof::Uploaded,
+                ..ready()
+            })
+        )
+        .is_ok()
+    );
+    let mut delete = queued();
+    delete.mutation.op = Operation::Delete;
+    delete.mutation.hash = None;
+    assert!(Publication::new(delete.clone(), None).is_err());
+    delete.mutation.blob_id = None;
+    delete.mutation.hash = Some("unexpected".into());
+    assert!(Publication::new(delete.clone(), None).is_err());
+    delete.mutation.hash = None;
+    assert!(Publication::new(delete.clone(), Some(ready())).is_err());
+    let delete = Publication::new(delete, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(delete.wire("sealed")).unwrap()["blobId"],
+        Value::Null
+    );
 }

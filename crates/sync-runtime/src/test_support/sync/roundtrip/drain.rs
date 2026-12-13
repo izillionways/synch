@@ -38,7 +38,7 @@ fn reordered_batch_replies_preserve_a_new_edit_and_reuse_the_renamed_blob() {
         assert_eq!(a.remote.uploads.get(), 5);
         assert_eq!(a.cursor(), 6);
         assert!(a.vault.mutations().await.unwrap().is_empty());
-        assert!(a.disk().push_copies.borrow().is_empty());
+        assert!(a.disk().trace.push_copies.borrow().is_empty());
         for (id, path, body, reused) in [
             (&edit, "edit.md", "newer", false),
             (&rename, "moved.md", "moved body", true),
@@ -184,7 +184,7 @@ fn interrupt_finishes_started_uploads_and_restart_drains_only_the_remainder() {
         for i in 0..COUNT {
             a.disk().put(&format!("{i}.md"), &i.to_string());
         }
-        (&a).scan().await.unwrap();
+        a.scan().await.unwrap();
         a.remote.upload_gate.close();
         let started = {
             let mut push = Box::pin(a.push());
@@ -267,7 +267,7 @@ fn reattachment_discards_late_acknowledgements_and_retries_the_same_mutation() {
             let id = a.entry_id("note.md").await;
             let before = a.disk().state(&id);
             let gate = if during_snapshot {
-                &a.disk().acceptance_read
+                &a.disk().gates.acceptance_read
             } else {
                 a.commit_reply()
             };
@@ -381,10 +381,8 @@ fn mixed_push_commits_in_order_and_replicates_the_encrypted_file() {
         let deleted = a.entry_id("deleted.md").await;
         a.edit("new.md", "new body").await;
         let new = a.entry_id("new.md").await;
-        let blob = a.disk().state(&new)["dirty"]["blobId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let upsert = a.disk().state(&new)["dirty"].clone();
+        let blob = upsert["blobId"].as_str().unwrap().to_owned();
         a.remove("deleted.md").await;
         // The fixture clock is fixed. Queue the delete later, so creation time wins over entry ID.
         let mut deletion = a.disk().state(&deleted)["dirty"].clone();
@@ -396,6 +394,20 @@ fn mixed_push_commits_in_order_and_replicates_the_encrypted_file() {
         .unwrap();
         a.upload_log = Some(upload::Log::default());
         assert_eq!(a.push().await.unwrap().mutations_pushed, 2);
+        for row in [&upsert, &deletion] {
+            let sent = &a.remote.receipts.borrow()[row["mutationId"].as_str().unwrap()].0;
+            assert_eq!(
+                sent,
+                &json!({
+                    "entryId": row["entryId"],
+                    "mutationId": row["mutationId"],
+                    "op": row["op"],
+                    "baseRevision": row["baseRevision"],
+                    "blobId": row["blobId"],
+                    "encryptedMetadata": row["encryptedMetadata"],
+                })
+            );
+        }
         let log = a.upload_log.as_ref().unwrap();
         let counts = |p: &crate::Progress| (p.total_known, p.completed_entries, p.total_entries);
         assert_eq!(
@@ -442,4 +454,50 @@ fn mixed_push_commits_in_order_and_replicates_the_encrypted_file() {
             disk::hash(b"new body")
         );
     })
+}
+
+#[test]
+fn acknowledging_an_earlier_upload_preserves_the_newer_blocked_mutation() {
+    crate::test_support::run_ready(async {
+        let (a, b) = pair();
+        a.edit("note.md", "first").await;
+        let id = a.entry_id("note.md").await;
+        a.commit_reply().close();
+        let mut push = Box::pin(a.push());
+        assert!(push.as_mut().now_or_never().is_none());
+
+        a.edit("note.md", "edited after dispatch").await;
+        // This mutation was evaluated against a lower file-size limit while
+        // the earlier revision's acknowledgement was outstanding.
+        let mut later = a.disk().state(&id)["dirty"].clone();
+        later["status"] = json!("blocked");
+        later["blockedReason"] = json!("file_too_large");
+        later["blockedEncryptedSizeBytes"] = json!(128);
+        later["blockedMaxFileSizeBytes"] = json!(100);
+        store::fixture::apply(a.disk().tables(), json!({"markDirty": {"mutation": later}}))
+            .unwrap();
+        a.commit_reply().open();
+        push.await.unwrap();
+
+        let state = a.disk().state(&id);
+        assert_eq!(state["remote"]["revision"], 1);
+        let queued = &state["dirty"];
+        assert_eq!(queued["baseRevision"], 1);
+        for field in [
+            "entryId",
+            "mutationId",
+            "blobId",
+            "hash",
+            "createdAt",
+            "status",
+            "blockedReason",
+            "blockedEncryptedSizeBytes",
+            "blockedMaxFileSizeBytes",
+        ] {
+            assert_eq!(queued[field], later[field], "{field}");
+        }
+        assert_ne!(queued["encryptedMetadata"], later["encryptedMetadata"]);
+        b.pull(PullMode::Scheduled).await.unwrap();
+        assert_eq!(b.disk().text("note.md").as_deref(), Some("first"));
+    });
 }

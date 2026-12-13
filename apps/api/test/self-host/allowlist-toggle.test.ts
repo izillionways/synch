@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
+import metadata from "../../metadata.json";
+import { reserveFreePort } from "./port";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,24 +12,6 @@ import { LocalDiskBlobObjectStorage } from "../../src/deploy/runtimes/node/local
 
 const API_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const TSX_BIN = path.join(API_ROOT, "node_modules/.bin/tsx");
-
-/** Reserves a free TCP port synchronously, mirroring test/self-host/e2e.test.ts. */
-async function reserveFreePort(): Promise<number> {
-	return new Promise((resolve, reject) => {
-		const probe = createServer();
-		probe.once("error", reject);
-		probe.listen(0, "127.0.0.1", () => {
-			const address = probe.address();
-			probe.close(() => {
-				if (!address || typeof address === "string") {
-					reject(new Error("failed to reserve a free port"));
-					return;
-				}
-				resolve(address.port);
-			});
-		});
-	});
-}
 
 describe("self-hosted Node runtime: password sign-up / allowlist gating", () => {
 	let cleanup: (() => Promise<void> | void)[] = [];
@@ -62,6 +45,11 @@ describe("self-hosted Node runtime: password sign-up / allowlist gating", () => 
 
 		const health = await runtime?.fetch(new Request("http://127.0.0.1:8787/health"));
 		expect(health?.status).toBe(200);
+		expect(await health?.json()).toMatchObject({
+			ok: true,
+			service: "synch-api",
+			version: metadata.version,
+		});
 
 		// Proves emailAndPassword actually reached createBetterAuth rather than
 		// merely being accepted as a config field: with the provider disabled,

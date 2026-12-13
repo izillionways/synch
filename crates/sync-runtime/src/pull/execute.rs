@@ -1,14 +1,28 @@
-use super::payload;
-use super::{Application, AppliedFiles, Check, Conflict, FileEvent, Locks, Row, Write};
-use crate::store::{EntryRow, Invalid, Mutation, Op, Query, RemoteRow, Tables, query, run};
-use std::collections::{HashMap, HashSet};
+//! Apply one locked batch. Store restoration stops at the commit boundary.
+mod writes;
+
+use self::writes::WriteProgress;
+use super::{
+    Application, AppliedFiles, ApplyFailure, Check, Conflict, DiskExpectation, FileEvent, Locks,
+    application::Observation, payload,
+};
+use crate::store::{Invalid, Lookup, Op, Record, Tables, run};
 use std::rc::Rc;
-use sync_platform::Content;
 
 #[derive(serde::Deserialize)]
 pub struct ExpectedFile {
     pub path: String,
     pub hash: Option<String>,
+}
+
+/// Inputs for a journaled download after earlier moves in the batch have
+/// resolved the physical spelling of the destination.
+pub struct JournalPlan<'a> {
+    pub entry_id: &'a str,
+    pub expected_hash: Option<&'a str>,
+    pub pending_mutation_id: Option<&'a str>,
+    pub local_path: Option<&'a str>,
+    pub text: bool,
 }
 
 #[allow(async_fn_in_trait)]
@@ -17,12 +31,7 @@ pub trait Apply {
     type Error: From<<Self::Tables as Tables>::Error>;
 
     type Content: payload::Host<Error = Self::Error>;
-    type Recovery<'a>: crate::recovery::host::Host<
-            Error = Self::Error,
-            Bytes = <Self::Content as Content>::Bytes,
-            Reservation = <Self::Content as Content>::Reservation,
-            Transfer = <Self::Content as Content>::Transfer,
-        >
+    type Recovery<'a>: payload::RecoveryFor<Self::Content>
     where
         Self: 'a;
 
@@ -37,7 +46,7 @@ pub trait Apply {
     async fn only_child(&self, path: &str) -> Result<bool, Self::Error>;
     /// Change the spelling of one existing path in place.
     async fn respell(&self, from: &str, to: &str) -> Result<(), Self::Error>;
-    async fn install(&self, id: &str) -> Result<(), Self::Error>;
+    async fn install(&self, id: &str, expected: &DiskExpectation) -> Result<bool, Self::Error>;
 
     fn payload(&self, id: &str) -> Result<Rc<payload::Payload<Self::Content>>, Self::Error>;
     fn recovery_host<'a>(
@@ -47,22 +56,11 @@ pub trait Apply {
 
     async fn journal(
         &self,
-        id: &str,
-        expected: Option<&str>,
-        pending: Option<&str>,
-        local_path: Option<&str>,
-        text: bool,
+        plan: JournalPlan<'_>,
         check: Check<'_, Self::Error>,
-    ) -> Result<(), Self::Error> {
-        self.payload(id)?
-            .journal(
-                &self.recovery_host(check)?,
-                id,
-                expected,
-                pending,
-                local_path,
-                text,
-            )
+    ) -> Result<bool, Self::Error> {
+        self.payload(plan.entry_id)?
+            .journal(&self.recovery_host(check)?, plan)
             .await
     }
     async fn conflict_copy(&self, path: &str) -> Result<bool, Self::Error>;
@@ -79,111 +77,22 @@ pub trait Apply {
     fn queued(&self) -> Result<(), Self::Error>;
 }
 
-struct EntrySnapshot<'a> {
-    id: &'a str,
-    remote: Option<RemoteRow>,
-    local: Option<Row>,
-}
-
-struct Snapshot<'a> {
-    entries: Vec<EntrySnapshot<'a>>,
-    dirty: Vec<(&'a str, Option<Mutation>)>,
-}
-
-impl<'a> Snapshot<'a> {
-    async fn capture<S: Tables>(store: &S, locks: &'a Locks) -> Result<Self, S::Error> {
-        let mut entries = Vec::with_capacity(locks.entry_ids.len());
-        for id in &locks.entry_ids {
-            entries.push(EntrySnapshot {
-                id,
-                remote: query(store, Query::Remote(id.clone())).await?,
-                local: query(store, Query::Local(id.clone())).await?,
-            });
-        }
-        let mut seen = HashSet::new();
-        let mut dirty = Vec::with_capacity(locks.dirty_entry_ids.len());
-        for id in &locks.dirty_entry_ids {
-            if seen.insert(id) {
-                dirty.push((id.as_str(), mutation(store, id).await?));
+// The base of a pending edit can differ from its remote row. Restore the
+// exact locked records together so path swaps and progress counts are atomic.
+async fn snapshot<S: Tables>(store: &S, locks: &Locks) -> Result<Vec<Option<Record>>, S::Error> {
+    let lookups: Vec<_> = locks.entry_ids.iter().cloned().map(Lookup::Id).collect();
+    let rows = crate::store::read_checked(store, &lookups).await?;
+    locks
+        .entry_ids
+        .iter()
+        .zip(rows)
+        .map(|(id, mut rows)| {
+            if rows.len() > 1 || rows.first().is_some_and(|r| r.entry_id != *id) {
+                return Err(Invalid("Unexpected pull snapshot entry".into()).into());
             }
-        }
-        Ok(Self { entries, dirty })
-    }
-
-    async fn restore<S: Tables>(self, store: &S) -> Result<(), S::Error> {
-        // Release every affected path before reclaiming any, including rename cycles.
-        for entry in &self.entries {
-            run(store, Op::ClearRemote(entry.id.into())).await?;
-            run(store, Op::ClearLocal(entry.id.into())).await?;
-        }
-        for EntrySnapshot { id, remote, local } in self.entries {
-            if remote.is_none() && local.is_none() && mutation(store, id).await?.is_none() {
-                run(store, Op::Delete(id.into())).await?;
-            }
-            if let Some(row) = remote {
-                run(store, Op::ApplyRemote(row)).await?;
-            }
-            if let Some(row) = local {
-                run(store, Op::ApplyLocal(row)).await?;
-            }
-        }
-        for (id, dirty) in self.dirty {
-            if let Some(mutation) = dirty {
-                run(
-                    store,
-                    Op::MarkDirty {
-                        mutation,
-                        require_base_blob: false,
-                    },
-                )
-                .await?;
-            } else {
-                clear_current(store, id).await?;
-            }
-        }
-        Ok(())
-    }
-}
-
-async fn mutation<S: Tables>(store: &S, id: &str) -> Result<Option<Mutation>, S::Error> {
-    query(store, Query::Dirty(id.into())).await
-}
-
-async fn clear_current<S: Tables>(store: &S, id: &str) -> Result<(), S::Error> {
-    if let Some(row) = mutation(store, id).await? {
-        run(store, Op::ClearMutation(row.mutation_id)).await?;
-    }
-    Ok(())
-}
-
-async fn upsert<S: Tables>(
-    store: &S,
-    row: &Row,
-    local_path: Option<String>,
-) -> Result<(), S::Error> {
-    let entry = EntryRow {
-        entry_id: row.entry_id.clone(),
-        path: row.path.clone(),
-        revision: row
-            .revision
-            .ok_or_else(|| Invalid("Missing pulled revision".into()))?,
-        blob_id: row.blob_id.clone(),
-        hash: row.hash.clone(),
-        deleted: row.deleted,
-        updated_at: row.updated_at,
-        local_mtime: row.local_mtime,
-        local_size: row.local_size,
-    };
-    run(
-        store,
-        Op::Upsert {
-            entry,
-            local_path,
-            with_blob: false,
-        },
-    )
-    .await?;
-    Ok(())
+            Ok(rows.pop())
+        })
+        .collect()
 }
 
 // The caller owns the path and entry locks throughout revalidation, writes and rollback.
@@ -191,10 +100,48 @@ pub async fn execute<A: Apply>(
     io: &A,
     app: &Application,
     check: Check<'_, A::Error>,
+) -> Result<AppliedFiles, ApplyFailure<A::Error>> {
+    let snapshot = begin(io, app, check)
+        .await
+        .map_err(ApplyFailure::BeforeWrite)?;
+    let mut progress = WriteProgress::default();
+    let applied = match apply(io, app, check, &mut progress).await {
+        Ok(files) => files,
+        Err(error) => return Err(abort(io, app, progress, snapshot, error).await),
+    };
+
+    // Cleanup can be replayed. Never restore the snapshot after commit.
+    cleanup(io, app, check).await.map_err(|error| {
+        io.invalidate();
+        ApplyFailure::AfterCommit(error)
+    })?;
+    Ok(applied)
+}
+
+async fn begin<A: Apply>(
+    io: &A,
+    app: &Application,
+    check: Check<'_, A::Error>,
+) -> Result<Vec<Option<Record>>, A::Error> {
+    let snapshot = snapshot(io.tables(), &app.locks).await?;
+    check("pull")?;
+    for file in &app.files {
+        io.event(file, crate::FileStatus::FileSyncStarted)?;
+    }
+    Ok(snapshot)
+}
+
+async fn apply<A: Apply>(
+    io: &A,
+    app: &Application,
+    check: Check<'_, A::Error>,
+    progress: &mut WriteProgress,
 ) -> Result<AppliedFiles, A::Error> {
+    // Start notifications may synchronously save a file or replace the vault.
+    check("pull")?;
     let mut changed = Vec::new();
     for (path, expected) in &app.disk {
-        if io.hash(path).await? != *expected {
+        if !matches!(expected, Observation::Hash(hash) if io.hash(path).await? == *hash) {
             changed.push(path.clone());
         }
     }
@@ -202,203 +149,66 @@ pub async fn execute<A: Apply>(
         return Err(io.changed(changed));
     }
 
-    let snapshot = Snapshot::capture(io.tables(), &app.locks).await?;
-    check("pull")?;
+    let applied = progress.write(io, app, check).await?;
+    for conflict in &app.collisions {
+        io.conflict(conflict)?;
+    }
     for file in &app.files {
-        io.event(file, crate::FileStatus::FileSyncStarted)?;
+        io.event(
+            file,
+            crate::FileStatus::FileSyncCompleted {
+                revision: file.revision,
+            },
+        )?;
     }
+    Ok(applied)
+}
 
-    let result = async {
-        let applied = {
-            let _hold = io
-                .event_gate()
-                .hold(app.suppress.iter().map(String::as_str));
-            writes(io, &app.writes, check).await?
-        };
-        for conflict in &app.collisions {
-            io.conflict(conflict)?;
+async fn abort<A: Apply>(
+    io: &A,
+    app: &Application,
+    progress: WriteProgress,
+    snapshot: Vec<Option<Record>>,
+    error: A::Error,
+) -> ApplyFailure<A::Error> {
+    io.invalidate();
+    let notification = app.files.iter().try_for_each(|file| {
+        io.event(
+            file,
+            crate::FileStatus::FileSyncFailed {
+                reason: "apply_failed",
+            },
+        )
+    });
+    if progress.started {
+        // Restore the store only. Recovery owns any partial changes to vault files.
+        let rows = app.locks.entry_ids.iter().cloned().zip(snapshot).collect();
+        if let Err(error) = run(io.tables(), Op::Restore(rows)).await {
+            return ApplyFailure::Interrupted(error.into());
         }
-        for file in &app.files {
-            io.event(
-                file,
-                crate::FileStatus::FileSyncCompleted {
-                    revision: file.revision,
-                },
-            )?;
-        }
-        Ok(applied)
     }
-    .await;
-
-    match result {
-        Err(error) => {
-            io.invalidate();
-            let notification = app.files.iter().try_for_each(|file| {
-                io.event(
-                    file,
-                    crate::FileStatus::FileSyncFailed {
-                        reason: "apply_failed",
-                    },
-                )
-            });
-            snapshot.restore(io.tables()).await?;
-            Err(match notification {
-                Ok(()) => error,
-                Err(notification) => io.notification_error(error, notification),
-            })
-        }
-        Ok(applied) => {
-            // A failed cleanup must be replayed without undoing the committed store updates.
-            let cleanup = async {
-                for id in &app.cleanup {
-                    check("pull")?;
-                    io.cleanup(id).await?;
-                }
-                if app.queued {
-                    io.queued()?;
-                }
-                Ok(applied)
-            }
-            .await;
-            if cleanup.is_err() {
-                io.invalidate();
-            }
-            cleanup
-        }
+    let error = match notification {
+        Ok(()) => error,
+        Err(notification) => io.notification_error(error, notification),
+    };
+    if progress.started {
+        ApplyFailure::Interrupted(error)
+    } else {
+        ApplyFailure::BeforeWrite(error)
     }
 }
 
-async fn writes<A: Apply>(
+async fn cleanup<A: Apply>(
     io: &A,
-    writes: &[Write],
+    app: &Application,
     check: Check<'_, A::Error>,
-) -> Result<AppliedFiles, A::Error> {
-    let store = io.tables();
-    let mut result = AppliedFiles::default();
-    let mut paths = HashMap::new();
-    // Admit the batch after start callbacks, which may reattach the store.
-    // Keep dependent moves together once file names start changing.
-    check("pull")?;
-    for write in writes {
-        match write {
-            Write::Conflict { event, mutation_id } => {
-                if let Some(path) = &event.conflict_path
-                    && !io.conflict_copy(path).await?
-                {
-                    return Err(io.changed(vec![path.clone()]));
-                }
-                run(store, Op::ClearMutation(mutation_id.clone())).await?;
-                io.conflict(event)?;
-            }
-            Write::Skip { row } => {
-                if let Some(local) =
-                    query::<_, Option<Row>>(store, Query::Local(row.entry_id.clone())).await?
-                    && let Some(path) = local.path
-                    && !path.is_empty()
-                    && io.hidden(&path).await?
-                {
-                    run(store, Op::ClearLocal(row.entry_id.clone())).await?;
-                }
-                run(store, Op::RecordSkipped(row.clone())).await?;
-            }
-            Write::Supersede { entry_id, incoming } => {
-                clear_current(store, entry_id).await?;
-                run(store, Op::ClearLocal(entry_id.clone())).await?;
-                if let Some(row) = incoming {
-                    run(store, Op::RecordSkipped(row.clone())).await?;
-                } else if let Some(mut row) =
-                    query::<_, Option<RemoteRow>>(store, Query::Remote(entry_id.clone())).await?
-                {
-                    // Tombstones retain their historical path.
-                    if !row.deleted {
-                        row.path = None;
-                    }
-                    run(store, Op::ApplyRemote(row)).await?;
-                }
-            }
-            Write::Remove { path } => result.deleted += u64::from(io.remove(path).await?),
-            Write::Adopt {
-                entry_id,
-                mutation_id,
-            } => {
-                if let Some(id) = mutation_id {
-                    run(store, Op::ClearMutation(id.clone())).await?;
-                }
-                run(store, Op::Delete(entry_id.clone())).await?;
-            }
-            Write::Release { row } => upsert(store, row, None).await?,
-            Write::Move {
-                entry_id,
-                from,
-                to,
-                alias,
-            } => {
-                if *alias {
-                    io.writable(from)?;
-                    io.writable(to)?;
-                    let path = super::alias::respell(
-                        from,
-                        to,
-                        async |path| io.only_child(path).await,
-                        async |from, to| io.respell(from, to).await,
-                    )
-                    .await?;
-                    paths.insert(entry_id.as_str(), path);
-                } else {
-                    io.move_file(from, to).await?;
-                }
-            }
-            Write::Verify { entry_id } => {
-                let destination = io.destination(entry_id)?;
-                if io.hash(&destination.path).await? != destination.hash {
-                    return Err(io.changed(vec![destination.path]));
-                }
-            }
-            Write::Journal {
-                entry_id,
-                expected,
-                pending,
-                text,
-            } => {
-                io.journal(
-                    entry_id,
-                    expected.as_deref(),
-                    pending.as_deref(),
-                    paths.get(entry_id.as_str()).map(String::as_str),
-                    *text,
-                    check,
-                )
-                .await?;
-            }
-            Write::Replace { entry_id, local } => {
-                io.payload(entry_id)?
-                    .blob(entry_id)?
-                    .replace(&io.recovery_host(check)?, *local)
-                    .await?
-            }
-            Write::Install { entry_id } => io.install(entry_id).await?,
-            Write::Preserve { entry_id } => {
-                let payload = io.payload(entry_id)?;
-                result.copies += u64::from(
-                    payload
-                        .blob(entry_id)?
-                        .preserve(&io.recovery_host(check)?, payload.reservation.clone())
-                        .await?,
-                )
-            }
-            Write::CommitMerge { entry_id } => {
-                io.payload(entry_id)?
-                    .blob(entry_id)?
-                    .commit_merge(&io.recovery_host(check)?)
-                    .await?
-            }
-            Write::Upsert { row } => {
-                upsert(store, row, paths.get(row.entry_id.as_str()).cloned()).await?
-            }
-            Write::Clear { mutation_id } => {
-                run(store, Op::ClearMutation(mutation_id.clone())).await?;
-            }
-        }
+) -> Result<(), A::Error> {
+    for id in &app.cleanup {
+        check("pull")?;
+        io.cleanup(id).await?;
     }
-    Ok(result)
+    if app.queued {
+        io.queued()?;
+    }
+    Ok(())
 }

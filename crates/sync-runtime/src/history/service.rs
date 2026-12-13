@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    operations::LocalHost,
-    store::{self, Query, Tables},
+    operations::{ScanHost, history_mutation},
+    store::{self, Tables, read},
 };
 
 /// Platform stores share the entry and dirty queries. The vault key stays
@@ -18,17 +18,23 @@ pub trait Stored: Errors {
 }
 impl<I: Stored> Local for I {
     async fn entry(&self, path: &str) -> Result<Option<Active>, Self::Error> {
-        store::query(self.tables(), Query::EntryAt(path.into()))
+        store::query(self.tables(), read::EntryAt(path.into()))
             .await
+            .map(|row| {
+                row.map(|r| Active {
+                    entry_id: r.entry_id,
+                    revision: r.revision,
+                    deleted: r.deleted,
+                })
+            })
             .map_err(Into::into)
     }
 }
 impl<I: Stored> Prepare for I {
     async fn dirty(&self, id: &str) -> Result<bool, Self::Error> {
-        let row: Option<serde::de::IgnoredAny> =
-            store::query(self.tables(), Query::Dirty(id.into()))
-                .await
-                .map_err(Into::into)?;
+        let row = store::query(self.tables(), read::dirty(id.into()))
+            .await
+            .map_err(Into::into)?;
         Ok(row.is_some())
     }
     async fn reseal(
@@ -98,13 +104,13 @@ impl<E> History<E> {
     // and queue admission have succeeded.
     pub async fn restore_version<L: Local<Error = E>>(
         &self,
-        host: impl LocalHost<Error = E>,
+        host: impl ScanHost<Error = E>,
         sessions: &impl Sessions<Error = E>,
         path: &str,
         open: impl FnOnce() -> Result<(L, Version), E>,
     ) -> Result<(), E> {
         self.check()?;
-        host.history_mutation(async |_| {
+        history_mutation(host, async |_| {
             let (local, version) = open()?;
             self.restore_listed(&local, sessions, path, version).await
         })
@@ -130,20 +136,19 @@ impl<E> History<E> {
 
     pub async fn restore_entries<L: Local<Error = E>>(
         &self,
-        host: impl LocalHost<Error = E>,
+        host: impl ScanHost<Error = E>,
         sessions: &impl Sessions<Error = E>,
         open: impl FnOnce() -> Result<(L, Vec<Entry>), E>,
     ) -> Result<Restored, E> {
         self.check()?;
-        let result = host
-            .history_mutation(async |_| {
-                let (local, entries) = open()?;
-                self.session(sessions, async |session| {
-                    self.restore_deleted(&local, &session, entries).await
-                })
-                .await
+        let result = history_mutation(host, async |_| {
+            let (local, entries) = open()?;
+            self.session(sessions, async |session| {
+                self.restore_deleted(&local, &session, entries).await
             })
-            .await?;
+            .await
+        })
+        .await?;
         self.check()?;
         Ok(result)
     }

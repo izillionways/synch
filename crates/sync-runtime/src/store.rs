@@ -1,20 +1,21 @@
-//! The persisted entry record and every operation on it. Hosts store
-//! records as given and supply two primitives, [`Tables`] reads and
-//! [`Tables::transact`]. The layout matches the existing IndexedDB and
-//! SQLite rows.
+//! The persisted entry record and every operation on it. Hosts supply
+//! indexed reads, snapshot scans and transactions over IndexedDB or SQLite.
 
 mod ops;
 mod query;
+pub mod read;
 mod record;
 mod rows;
+pub(crate) use rows::sort_by_update;
 
+use crate::mutation::BlockedReason;
 use serde::{Deserialize, Serialize};
 
 pub use ops::{Deferred, Op, Plan, PushWrite, Reconcile};
 pub use query::Query;
 pub use record::{Mutation, Progress, Record, Status, count};
 pub mod connection;
-pub use rows::{BaseRow, EntryRow, PendingRow, ReconcileState, RemoteRow, StateRow};
+pub use rows::{BaseRow, EntryRow, PendingRow, ReconcileState, RemoteRow, StateInput, StateRow};
 
 /// Capture the store and its coordinator together before any host call can
 /// replace the attachment. The operation epoch guards subsequent awaits.
@@ -121,6 +122,16 @@ impl Writes {
 #[derive(Debug, PartialEq)]
 pub struct Invalid(pub String);
 
+/// Columns needed for a read-only pass over the entry table.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScanFields {
+    Reconcile,
+    Local,
+    Remote,
+    RemotePaths,
+}
+
 /// The store primitives. A transaction reads `plan.reads()`, calls
 /// `plan.decide` synchronously and applies the writes, because IndexedDB
 /// commits a transaction at the next await that is not one of its own
@@ -129,6 +140,19 @@ pub struct Invalid(pub String);
 pub trait Tables {
     type Error: From<Invalid>;
     async fn read(&self, lookups: &[Lookup]) -> Result<Vec<Vec<Record>>, Self::Error>;
+    /// Project each page before reading the next, preserving snapshot order.
+    async fn scan<T: 'static>(
+        &self,
+        _fields: ScanFields,
+        project: fn(&Record) -> Option<T>,
+    ) -> Result<Vec<T>, Self::Error> {
+        let rows = read_checked(self, &[Lookup::All]).await?;
+        Ok(rows
+            .into_iter()
+            .flatten()
+            .filter_map(|r| project(&r))
+            .collect())
+    }
     async fn transact(&self, plan: Plan) -> Result<bool, Self::Error>;
 }
 
@@ -136,12 +160,58 @@ pub async fn run<S: Tables>(store: &S, op: Op) -> Result<bool, S::Error> {
     store.transact(Plan::new(op)).await
 }
 
+/// Read the local file occupying this path, including its original spelling.
+pub async fn local_at<S: Tables>(
+    store: &S,
+    path: &str,
+) -> Result<Option<crate::mutation::Row>, S::Error> {
+    let rows = read_checked(store, &Query::LocalAt(path.into()).lookups()).await?;
+    Ok(query::local_row(&mut rows.into_iter()))
+}
+
+pub(crate) async fn by_id<S: Tables>(
+    store: &S,
+    id: impl Into<String>,
+) -> Result<Option<Record>, S::Error> {
+    let rows = read_checked(store, &[Lookup::Id(id.into())]).await?;
+    Ok(rows.into_iter().flatten().next())
+}
+
+pub(crate) async fn states<S: Tables>(
+    store: &S,
+    ids: &[&str],
+) -> Result<Vec<Option<StateRow>>, S::Error> {
+    let lookups: Vec<_> = ids.iter().map(|id| Lookup::Id((*id).into())).collect();
+    Ok(read_checked(store, &lookups)
+        .await?
+        .into_iter()
+        .map(|found| found.into_iter().next().map(|r| r.state()))
+        .collect())
+}
+
+pub(crate) async fn local_rows<S: Tables>(
+    store: &S,
+) -> Result<Vec<crate::mutation::Row>, S::Error> {
+    let mut locals = store.scan(ScanFields::Local, Record::local).await?;
+    rows::sort_by_update(&mut locals, |r| (r.updated_at, &r.entry_id));
+    Ok(locals)
+}
+
+pub async fn remote_rows<S: Tables>(store: &S) -> Result<Vec<crate::mutation::Row>, S::Error> {
+    let mut rows = store
+        .scan(ScanFields::Remote, |r| {
+            r.remote().map(crate::mutation::Row::from)
+        })
+        .await?;
+    rows::sort_by_update(&mut rows, |r| (r.updated_at, &r.entry_id));
+    Ok(rows)
+}
+
 pub async fn entry_id_for_path<S: Tables>(
     store: &S,
     path: String,
 ) -> Result<Option<String>, S::Error> {
-    let rows = read_checked(store, &query::entry_lookups(&path)).await?;
-    Ok(query::entry_at(&path, &mut rows.into_iter()).map(|r| r.entry_id))
+    Ok(query(store, read::EntryAt(path)).await?.map(|r| r.entry_id))
 }
 
 pub async fn path_for_entry<S: Tables>(store: &S, id: String) -> Result<Option<String>, S::Error> {
@@ -165,19 +235,23 @@ pub async fn has_pending<S: Tables>(store: &S) -> Result<bool, S::Error> {
     Ok(rows[0].iter().any(|row| row.pending().is_some()))
 }
 
+fn blocked_lookups() -> impl Iterator<Item = Lookup> {
+    BlockedReason::ALL
+        .into_iter()
+        .map(|reason| Lookup::Blocked(reason.as_str().into()))
+}
+
 /// Check all mutation queues in one host read before opening a read-only replica.
 /// Only existence matters. Avoid serializing pending metadata into query results.
 pub(crate) async fn has_local_changes<S: Tables>(store: &S) -> Result<bool, S::Error> {
-    let lookups = [
-        first_pending(),
-        Lookup::Blocked("file_too_large".into()),
-        Lookup::Blocked("incompatible_path".into()),
-    ];
+    let lookups: Vec<_> = std::iter::once(first_pending())
+        .chain(blocked_lookups())
+        .collect();
     let rows = read_checked(store, &lookups).await?;
     Ok(rows.iter().any(|matches| !matches.is_empty()))
 }
 
-async fn read_checked<S: Tables>(
+pub(crate) async fn read_checked<S: Tables + ?Sized>(
     store: &S,
     lookups: &[Lookup],
 ) -> Result<Vec<Vec<Record>>, S::Error> {
@@ -188,14 +262,16 @@ async fn read_checked<S: Tables>(
     Ok(rows)
 }
 
-/// Answers `query` as its row type.
-pub async fn query<S: Tables, T: serde::de::DeserializeOwned>(
-    store: &S,
-    query: Query,
-) -> Result<T, S::Error> {
-    let rows = store.read(&query.lookups()).await?;
-    let value = query.answer(rows)?;
-    serde_json::from_value(value).map_err(|e| Invalid(format!("Invalid store row: {e}")).into())
+/// Each request fixes its output type. Convert rows to domain types after the read.
+///
+/// ```compile_fail,E0308
+/// use sync_runtime::store::{query, read, EntryRow, Tables};
+/// async fn wrong_row<S: Tables>(store: &S) -> Result<Option<EntryRow>, S::Error> {
+///     query(store, read::remote("note".into())).await
+/// }
+/// ```
+pub async fn query<S: Tables, Q: read::Read>(store: &S, query: Q) -> Result<Q::Output, S::Error> {
+    query.execute(store).await
 }
 
 #[cfg(test)]

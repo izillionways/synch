@@ -1,5 +1,7 @@
+use super::blocked::UploadBlock;
 use crate::{Operation, rules};
 use serde::Deserialize;
+use sync_content::{ContentIdentity, MissingContent};
 
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -35,48 +37,58 @@ impl Input {
     pub fn hash(&self) -> Option<&str> {
         self.request.mutation.hash.as_deref()
     }
-    pub fn op(&self) -> crate::Operation {
-        self.request.mutation.op
-    }
     pub fn entry_id(&self) -> &str {
         &self.request.entry_id
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub enum Action {
+pub(super) enum Action<'a> {
     Delete,
-    Block,
-    Upload {
-        reuse_base: bool,
-        retain_ciphertext: bool,
-    },
+    Block(UploadBlock),
+    Upload(UploadPlan<'a>),
+}
+
+/// Only an authenticated upsert has a content identity. Pass that identity
+/// through staging without looking it up again from the optional wire fields.
+#[derive(Debug, PartialEq)]
+pub(crate) struct UploadPlan<'a> {
+    pub path: &'a str,
+    pub identity: ContentIdentity<'a>,
+    pub reuse_base: bool,
+    pub retain_ciphertext: bool,
 }
 
 /// Deletes must still be able to remove a legacy incompatible path. An upsert
 /// must authenticate its content identity before the host reads any bytes.
-pub(super) fn inspect(input: &Input) -> Result<Action, String> {
+pub(super) fn inspect(input: &Input) -> Result<Action<'_>, String> {
     let mutation = &input.request.mutation;
     if mutation.op == Operation::Delete {
+        if input.metadata_hash.is_some() {
+            return Err("Delete metadata must not contain a hash.".into());
+        }
         return Ok(Action::Delete);
     }
     if !rules::portable(&input.path) {
-        return Ok(Action::Block);
+        return Ok(Action::Block(UploadBlock::IncompatiblePath));
     }
     let id = &input.request.mutation_id;
-    if mutation.blob_id.as_deref().is_none_or(str::is_empty) {
-        return Err(format!("Upsert mutation {id} is missing a blobId."));
-    }
-    if mutation.hash.as_deref().is_none_or(str::is_empty) {
-        return Err(format!("Upsert mutation {id} is missing a hash."));
-    }
-    if input.metadata_hash != mutation.hash {
+    let identity = mutation.identity().map_err(|missing| {
+        let field = match missing {
+            MissingContent::BlobId => "blobId",
+            MissingContent::Hash => "hash",
+        };
+        format!("Upsert mutation {id} is missing a {field}.")
+    })?;
+    if input.metadata_hash.as_deref() != Some(identity.hash()) {
         return Err(format!(
             "Upsert mutation {id} metadata hash does not match."
         ));
     }
-    Ok(Action::Upload {
+    Ok(Action::Upload(UploadPlan {
+        path: input.path(),
+        identity,
         reuse_base: mutation.references_base(),
         retain_ciphertext: rules::auto_merge(&input.path),
-    })
+    }))
 }

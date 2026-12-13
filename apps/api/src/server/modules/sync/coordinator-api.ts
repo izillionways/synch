@@ -38,10 +38,13 @@ export function createCoordinatorApi({
 		purgeVault: vault.purge,
 		stageBlob: blobs.stage,
 		abortStagedBlob: blobs.abort,
+		canReadBlob: blobs.canRead,
 		deleteBlob: blobs.delete,
 		runGc: blobs.runGc,
 		requireAccess: connections.requireAccess,
 		hello: connections.hello,
+		prepareRenewal: connections.prepareRenewal,
+		reauthenticateAfterMs: connections.reauthenticateAfterMs,
 		storageStatus: vault.storageStatus,
 		detachLocalVault: connections.detach,
 		prepareSocketSession: connections.prepare,
@@ -53,27 +56,27 @@ export function createCoordinatorApi({
 			await maintenance.flushSummary(...args);
 		},
 
-		listEntryStates(_session: SocketSession, input: ListEntryStatesMessage): EntryStatesListedMessage {
-			return { type: "entry_states_listed", requestId: input.requestId, ...entries.listStates(input) };
+		async listEntryStates(session: SocketSession, input: ListEntryStatesMessage): Promise<EntryStatesListedMessage> {
+			return { type: "entry_states_listed", requestId: input.requestId, ...await entries.listStates(session, input) };
 		},
 		async listEntryVersions(
-			_session: SocketSession,
+			session: SocketSession,
 			input: ListEntryVersionsMessage,
 		): Promise<EntryVersionsListedMessage> {
 			return {
 				type: "entry_versions_listed",
 				requestId: input.requestId,
-				...entries.listVersions(input),
+				...await entries.listVersions(session, input),
 			};
 		},
 		async listDeletedEntries(
-			_session: SocketSession,
+			session: SocketSession,
 			input: ListDeletedEntriesMessage,
 		): Promise<DeletedEntriesListedMessage> {
 			return {
 				type: "deleted_entries_listed",
 				requestId: input.requestId,
-				...entries.listDeleted(input),
+				...await entries.listDeleted(session, input),
 			};
 		},
 		async commitMutations(
@@ -154,10 +157,9 @@ export function createCoordinatorApi({
 			session: SocketSession,
 			input: PurgeDeletedEntriesMessage,
 		): Promise<DeletedEntriesPurgeResult> {
-			const { results, candidateBlobIds } = await entries.purge(session, input);
+			const { results } = await entries.purge(session, input);
 			return {
 				message: { type: "deleted_entries_purged", requestId: input.requestId, results },
-				candidateBlobIds,
 			};
 		},
 	};

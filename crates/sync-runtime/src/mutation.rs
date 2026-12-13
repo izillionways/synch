@@ -1,4 +1,7 @@
 use crate::Operation;
+use serde::{Deserialize, Serialize};
+use sync_content::ContentIdentity;
+pub use sync_content::{Context, Metadata};
 
 #[derive(Deserialize, Clone, Copy, Debug)]
 pub struct Stat {
@@ -6,15 +9,7 @@ pub struct Stat {
     pub size: f64,
 }
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Deserialize, Serialize, Debug)]
-pub struct Metadata {
-    pub path: String,
-    pub hash: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize, Debug, Default)]
+#[derive(Clone, Deserialize, Serialize, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
     pub entry_id: String,
@@ -64,11 +59,50 @@ pub struct Dirty {
     pub blocked: Option<Blocked>,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Pending,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedReason {
+    FileTooLarge,
+    IncompatiblePath,
+}
+
+impl BlockedReason {
+    /// Lookup order also determines the order of local warnings.
+    pub const ALL: [Self; 2] = [Self::FileTooLarge, Self::IncompatiblePath];
+
+    /// Older blocked mutations predate path checks and carry no reason.
+    pub(crate) const LEGACY: Self = Self::FileTooLarge;
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileTooLarge => "file_too_large",
+            Self::IncompatiblePath => "incompatible_path",
+        }
+    }
+
+    pub(crate) fn from_stored(value: Option<&str>) -> Result<Self, String> {
+        let Some(value) = value else {
+            return Ok(Self::LEGACY);
+        };
+        Self::ALL
+            .into_iter()
+            .find(|r| r.as_str() == value)
+            .ok_or_else(|| format!("Unknown block reason: {value}"))
+    }
+}
+
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Blocked {
-    pub status: &'static str,
-    pub blocked_reason: &'static str,
+    pub status: Status,
+    pub blocked_reason: BlockedReason,
     pub blocked_encrypted_size_bytes: u64,
     pub blocked_max_file_size_bytes: u64,
 }
@@ -87,32 +121,6 @@ pub struct Update {
     pub delete_entry: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_base_blob: Option<bool>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Context<'a> {
-    pub entry_id: &'a str,
-    pub revision: u64,
-    pub op: Operation,
-    pub blob_id: Option<&'a str>,
-}
-
-impl<'a> Context<'a> {
-    /// The metadata of a pending mutation is sealed for the revision after its base.
-    pub fn pending(
-        entry_id: &'a str,
-        op: Operation,
-        blob_id: Option<&'a str>,
-        base_revision: u64,
-    ) -> Option<Self> {
-        Some(Self {
-            entry_id,
-            revision: base_revision.checked_add(1)?,
-            op,
-            blob_id,
-        })
-    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -157,6 +165,17 @@ impl From<Prepared> for Update {
     }
 }
 
+impl Row {
+    pub(crate) fn identity(&self) -> Option<ContentIdentity<'_>> {
+        if self.deleted {
+            return None;
+        }
+        ContentIdentity::whole_v2(self.blob_id.as_deref(), self.hash.as_deref()).ok()
+    }
+}
+
+mod content;
+
 /// The physical spelling can differ from the authenticated remote path.
 pub async fn prepare<W: Writer>(
     io: &W,
@@ -166,68 +185,27 @@ pub async fn prepare<W: Writer>(
     edit: Edit<'_>,
     require_base_blob: Option<bool>,
 ) -> Result<Prepared, W::Error> {
-    let (op, local_path, hash, blob_id, stat) = match edit {
-        Edit::Delete => (Operation::Delete, None, None, None, None),
-        Edit::Upsert {
-            local_path,
-            hash,
-            previous,
-            stat,
-        } => {
-            let reusable = previous
-                .or(base)
-                .filter(|r| !r.deleted && r.hash.as_deref() == Some(hash))
-                .and_then(|r| r.blob_id.as_ref())
-                .filter(|s| !s.is_empty());
-            let blob = match reusable {
-                Some(id) => id.clone(),
-                None => io.uuid()?,
-            };
-            (
-                Operation::Upsert,
-                Some(local_path.to_owned()),
-                Some(hash),
-                Some(blob),
-                stat,
-            )
-        }
-    };
-    let revision = base.and_then(|r| r.revision).unwrap_or(0);
+    let content = edit.resolve_content(base, || io.uuid())?;
     let mutation_id = io.uuid()?;
-    let encrypted_metadata = io
-        .encrypt(
-            path,
-            hash,
-            Context {
-                entry_id: id,
-                revision: revision
-                    .checked_add(1)
-                    .ok_or_else(|| W::invalid("Invalid base revision"))?,
-                op,
-                blob_id: blob_id.as_deref(),
-            },
-        )
-        .await?;
+    let revision = base.and_then(|row| row.revision).unwrap_or(0);
+    let pending = content.seal(io, id, path, revision).await?;
     let now = io.now();
-    let hash = hash.map(str::to_owned);
+    let (local_path, stat) = match edit {
+        Edit::Delete => (None, None),
+        Edit::Upsert {
+            local_path, stat, ..
+        } => (Some(local_path.to_owned()), stat),
+    };
     let local = Row {
-        entry_id: id.into(),
+        entry_id: pending.entry_id.clone(),
         path: local_path,
         revision: None,
-        deleted: op == Operation::Delete,
-        blob_id: blob_id.clone(),
-        hash: hash.clone(),
+        deleted: pending.op == Operation::Delete,
+        blob_id: pending.blob_id.clone(),
+        hash: pending.hash.clone(),
         updated_at: now,
         local_mtime: stat.map(|s| s.mtime),
         local_size: stat.map(|s| s.size),
-    };
-    let pending = Pending {
-        entry_id: id.into(),
-        op,
-        base_revision: revision,
-        blob_id,
-        hash,
-        encrypted_metadata,
     };
     let dirty = Dirty {
         pending,
@@ -243,3 +221,6 @@ pub async fn prepare<W: Writer>(
         require_base_blob,
     })
 }
+
+#[cfg(test)]
+mod tests;

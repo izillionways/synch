@@ -10,9 +10,8 @@ use crate::{
     operations::FileOperation,
     pull::{self, *},
     scheduler::connection::{Host as Connection, Socket},
-    store::{self, Query},
+    store::{self, read},
 };
-use serde::de::DeserializeOwned;
 
 pub trait PullStore: SessionStore {
     async fn markers(&self) -> Result<Vec<Marker>, Self::Error>;
@@ -40,7 +39,12 @@ impl<R: SessionFiles> PullFiles<R> {
 impl<R: SessionFiles> PathFilter for PullFiles<R> {
     type Error = <R as Connection>::Error;
     async fn excluded(&self, path: &str) -> Result<bool, Self::Error> {
-        Ok(self.selection.excluded(self.policy.excluded(path).await?))
+        let exclusion = if self.policy.host.storage_excluded(path).await? {
+            crate::rules::Exclusion::Storage(true)
+        } else {
+            self.policy.excluded(path).await?
+        };
+        Ok(self.selection.excluded(exclusion))
     }
 }
 impl<R: SessionFiles<Store: PullStore>> SelectionStore for PullFiles<R> {
@@ -62,15 +66,20 @@ impl<S: Socket, T: PullStore<Error = S::Error>> SyncRuntime<S, T> {
         &self,
         host: &R,
     ) -> Result<bool, S::Error> {
-        self.core
+        let attachment = self.attached();
+        let version = self.core.file_version();
+        let included = self
+            .core
             .newly_included(host, async || {
-                let Some(store) = self.store() else {
+                let Some(attachment) = attachment.as_ref() else {
                     return Ok(false);
                 };
-                let policy = FileOperation::new(host, store.deferred());
-                has_newly_included_files(&PullFiles::new(store, policy)).await
+                let policy = attachment.files_at(host, version, "pull")?;
+                has_newly_included_files(&PullFiles::new(attachment.store.clone(), policy)).await
             })
-            .await
+            .await?;
+        version.check_host(host, "pull")?;
+        Ok(included)
     }
 }
 
@@ -111,6 +120,7 @@ pub trait PullPlatform: Sized {
     async fn same(&self, a: &str, b: &str) -> Result<bool, Self::Error>;
     async fn exists(&self, path: &str) -> Result<bool, Self::Error>;
     fn local_time(&self) -> Result<crate::rules::LocalTime, Self::Error>;
+    fn utc_time(timestamp: f64) -> Result<crate::rules::LocalTime, Self::Error>;
     fn conflict_policy(&self) -> Result<Option<String>, Self::Error>;
     fn rollback(&self, event: Rollback<'_>) -> Result<(), Self::Error>;
     fn failed(&self, file: &FileEvent, reason: &str) -> Result<(), Self::Error>;
@@ -129,6 +139,9 @@ pub struct PullWorkspace<P: PullPlatform> {
     content: PullContent<P::Content>,
 }
 impl<P: PullPlatform> PullWorkspace<P> {
+    fn target(&self, slot: usize) -> Result<P::Target, P::Error> {
+        Ok(self.io.target(&self.files, self.payloads()?.prepared(slot)))
+    }
     pub fn open(
         io: P,
         store: P::Store,
@@ -174,7 +187,12 @@ impl<P: PullPlatform> Lookup for PullWorkspace<P> {
     }
 }
 impl<P: PullPlatform> QueryStore for PullWorkspace<P> {
-    async fn query<T: DeserializeOwned>(&self, q: Query) -> Result<T, P::Error> {
+    async fn local_at(&self, path: &str) -> Result<Option<crate::mutation::Row>, P::Error> {
+        store::local_at(self.files.store.tables(), path)
+            .await
+            .map_err(Into::into)
+    }
+    async fn query<Q: read::Read>(&self, q: Q) -> Result<Q::Output, P::Error> {
         store::query(self.files.store.tables(), q)
             .await
             .map_err(Into::into)
@@ -263,6 +281,20 @@ impl<P: PullPlatform> Planning for PullWorkspace<P> {
     }
 }
 impl<P: PullPlatform> Preparation for PullWorkspace<P> {
+    fn utc_time(timestamp: f64) -> Result<crate::rules::LocalTime, P::Error> {
+        P::utc_time(timestamp)
+    }
+
+    async fn copy_kind(
+        &self,
+        slot: usize,
+        path: &str,
+        check: Check<'_, P::Error>,
+    ) -> Result<Option<crate::recovery::PathKind>, P::Error> {
+        use crate::recovery::host::FileIo;
+        self.target(slot)?.recovery_host(check)?.kind(path).await
+    }
+
     fn local_events(
         &self,
     ) -> Result<impl crate::local::events::Events<Error = P::Error>, P::Error> {
@@ -289,14 +321,8 @@ impl<P: PullPlatform> Workspace for PullWorkspace<P> {
         slot: usize,
         app: &Application,
         check: Check<'_, P::Error>,
-    ) -> Result<AppliedFiles, P::Error> {
-        let target = self.io.target(
-            &self.files,
-            payload::PreparedSlot {
-                content: self.payloads()?.clone(),
-                slot,
-            },
-        );
+    ) -> Result<AppliedFiles, ApplyFailure<P::Error>> {
+        let target = self.target(slot).map_err(ApplyFailure::BeforeWrite)?;
         pull::execute(&target, app, check).await
     }
     fn changed_paths(&self, error: &P::Error) -> Result<Vec<String>, P::Error> {

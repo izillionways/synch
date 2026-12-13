@@ -6,7 +6,7 @@ use sync_runtime::{
     blob::Verified,
     operations::config::Vault,
     rules::PathRules,
-    store::{EntryRow, Query},
+    store::{EntryRow, read},
 };
 use wasm_bindgen::prelude::*;
 
@@ -44,7 +44,7 @@ impl Vault for Adapter {
                 .clone(),
         )
     }
-    async fn query<T: serde::de::DeserializeOwned>(&self, query: Query) -> Result<T, JsValue> {
+    async fn query<Q: read::Read>(&self, query: Q) -> Result<Q::Output, JsValue> {
         self.store.query(query).await
     }
     async fn download(&self, row: &EntryRow, blob: &str) -> Result<Verified<JsBytes>, JsValue> {

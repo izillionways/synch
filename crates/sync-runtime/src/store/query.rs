@@ -70,7 +70,7 @@ impl Query {
         let mut rows = rows.into_iter();
         Ok(match self {
             Self::Remote(_) | Self::RemoteAt(_) => json(one(&mut rows).and_then(|r| r.remote())),
-            Self::Local(_) | Self::LocalAt(_) => json(one(&mut rows).and_then(|r| r.local())),
+            Self::Local(_) | Self::LocalAt(_) => json(local_row(&mut rows)),
             Self::Entry(_) => json(one(&mut rows).and_then(|r| r.entry())),
             Self::State(_) => json(one(&mut rows).map(|r| r.state())),
             Self::Dirty(_) => json(one(&mut rows).and_then(|r| r.pending())),
@@ -136,6 +136,12 @@ pub(super) fn entry_at(
     }
 }
 
+pub(super) fn local_row(
+    rows: &mut impl Iterator<Item = Vec<Record>>,
+) -> Option<crate::mutation::Row> {
+    one(rows).and_then(|record| record.local())
+}
+
 fn one(rows: &mut impl Iterator<Item = Vec<Record>>) -> Option<Record> {
     rows.next().unwrap_or_default().into_iter().next()
 }
@@ -151,12 +157,9 @@ fn json(value: impl Serialize) -> Value {
 }
 
 fn integral(value: Value) -> Value {
-    const SAFE: f64 = 9_007_199_254_740_991.0;
     match value {
         Value::Number(number) => match number.as_f64() {
-            Some(n)
-                if !number.is_i64() && !number.is_u64() && n.fract() == 0.0 && n.abs() <= SAFE =>
-            {
+            Some(n) if !number.is_i64() && !number.is_u64() && crate::is_safe_integer(n) => {
                 (n as i64).into()
             }
             _ => Value::Number(number),

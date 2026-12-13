@@ -4,11 +4,14 @@ pub use super::driver::Deferral;
 pub use super::run::{PushResult, Stale, StopReason};
 use super::{
     Candidate, Prepared,
-    commit::{Action, Reply, Request, ServerRejection},
+    blocked::{Reason, UploadBlock},
+    commit::{Action, Publication, Reply, ServerRejection},
     driver::{Driver, Step},
     prepare,
     progress::Progress,
+    uploads::ReadyContent,
 };
+use crate::blob::StoredBytes;
 use futures_util::{
     FutureExt, StreamExt,
     future::{Either, LocalBoxFuture, select},
@@ -23,19 +26,22 @@ pub enum Open {
 }
 
 pub enum Staged {
-    Ready,
+    Ready(ReadyContent),
     Retry,
     Quota,
-    Blocked,
-    TooLarge { stored_bytes: u64 },
+    /// The replacement mutation was already saved with its block reason.
+    Blocked(Reason),
+    /// The original mutation still needs to be marked under its entry lock.
+    TooLarge {
+        stored_bytes: StoredBytes,
+    },
 }
 
 enum Outcome {
-    Ready(Box<Request>),
+    Ready(Publication),
     Retry,
     Deferred,
-    IncompatiblePath,
-    FileTooLarge,
+    Blocked(Reason),
     Quota,
 }
 
@@ -46,7 +52,7 @@ impl Outcome {
             Self::Retry => Prepared::Retry,
             Self::Deferred => Prepared::Deferred,
             Self::Quota => Prepared::Quota,
-            Self::IncompatiblePath | Self::FileTooLarge => Prepared::Blocked,
+            Self::Blocked(_) => Prepared::Blocked,
         }
     }
 }
@@ -63,18 +69,23 @@ pub trait Upload {
     type Error;
     fn invalid(message: &str) -> Self::Error;
     async fn authenticate(&self, file: &Self::File) -> Result<(), Self::Error>;
-    fn mutation_id(&self, file: &Self::File) -> Result<String, Self::Error>;
+    fn mutation_id(&self, file: &Self::File) -> String;
     async fn open(&self, file: &Self::File) -> Result<Open, Self::Error>;
-    async fn size(&self, file: &Self::File) -> Result<Option<u64>, Self::Error>;
-    async fn block(&self, file: &Self::File, bytes: Option<u64>) -> Result<(), Self::Error>;
+    async fn size(&self, file: &Self::File) -> Result<Option<StoredBytes>, Self::Error>;
+    async fn block(&self, file: &Self::File, block: UploadBlock) -> Result<(), Self::Error>;
     async fn stage(
         &self,
         file: &Self::File,
-        reuse: bool,
-        retain: bool,
+        plan: prepare::UploadPlan<'_>,
     ) -> Result<Staged, Self::Error>;
     fn failed(&self, file: &Self::File, reason: &str) -> Result<(), Self::Error>;
     fn release(&self, file: &Self::File);
+}
+
+/// A prepared file travels with the exact request used to match its reply.
+pub struct Submission<'a, F> {
+    pub file: &'a F,
+    pub(super) publication: &'a Publication,
 }
 
 #[allow(async_fn_in_trait)]
@@ -82,11 +93,11 @@ pub trait Commit: Upload {
     type Verification;
     async fn verify(
         &self,
-        files: &[Self::File],
+        files: &[Submission<'_, Self::File>],
     ) -> Result<(Vec<Option<Deferral>>, Self::Verification), Self::Error>;
     async fn send(
         &self,
-        files: &[Self::File],
+        files: &[Submission<'_, Self::File>],
         verification: Self::Verification,
     ) -> Result<Vec<Reply>, Self::Error>;
     fn forget(&self, id: &str) -> Result<(), Self::Error>;
@@ -114,7 +125,6 @@ pub trait QueueIo: Upload {
         limit: usize,
     ) -> Result<Vec<(Candidate, Self::File)>, Self::Error>;
     fn delay(&self, ms: u32) -> LocalBoxFuture<'_, ()>;
-    async fn reconcile(&self) -> Result<(), Self::Error>;
     async fn still_pending(&self, file: &Self::File) -> Result<bool, Self::Error>;
     async fn checkpoint(&self, cursor: u64) -> Result<(), Self::Error>;
     fn stalled(&self) -> Self::Error;
@@ -295,7 +305,11 @@ impl PushService {
             driver: Driver::new(cursor, priority, workers),
         }
     }
-    pub async fn push_pending<I: QueueIo + Commit>(self, io: &I) -> Result<PushResult, I::Error> {
+    pub async fn push_pending<I: QueueIo + Commit>(
+        self,
+        io: &I,
+        rescan: impl AsyncFn() -> Result<(), I::Error>,
+    ) -> Result<PushResult, I::Error> {
         let run = RefCell::new(self.driver);
         let progress = Progress::default();
         let mut workers = Workers {
@@ -383,7 +397,7 @@ impl PushService {
                     }
                     Step::Drain => workers.drain().await,
                     Step::Reconcile => {
-                        io.reconcile().await?;
+                        rescan().await?;
                         for file in &restored {
                             if io.still_pending(file).await? {
                                 return Err(io.stalled());

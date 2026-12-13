@@ -358,31 +358,6 @@ importers:
         specifier: ^4.172.1
         version: 4.172.1(@types/node@25.6.0)(vitest@5.1.2(@types/node@25.6.0)(jsdom@30.1.1(@noble/hashes@2.4.0))(msw@2.15.0(@types/node@25.6.0)(typescript@7.0.2))(vite@8.4.2(@types/node@25.6.0)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.15)))
 
-  apps/cli:
-    dependencies:
-      '@synch/sync-client':
-        specifier: workspace:*
-        version: link:../../packages/sync-client
-      '@synch/sync-runtime':
-        specifier: workspace:*
-        version: link:../../packages/sync-runtime
-      chokidar:
-        specifier: ^5.0.0
-        version: 5.0.0
-    devDependencies:
-      '@types/node':
-        specifier: ^24.0.0
-        version: 24.12.2
-      esbuild:
-        specifier: ^0.28.2
-        version: 0.28.2
-      tsx:
-        specifier: ^4.23.15
-        version: 4.23.15
-      vitest:
-        specifier: ^5.1.2
-        version: 5.1.2(@types/node@24.12.2)(jsdom@30.1.1(@noble/hashes@2.4.0))(vite@8.4.2(@types/node@24.12.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
-
   apps/obsidian-plugin:
     dependencies:
       '@synch/sync-client':
@@ -452,24 +427,15 @@ importers:
       '@synch/sync-transport':
         specifier: workspace:*
         version: link:../../packages/sync-transport
-      '@synch/vault-crypto':
-        specifier: workspace:*
-        version: link:../../packages/vault-crypto
       '@types/node':
         specifier: ^25.6.0
         version: 25.6.0
-      '@types/ws':
-        specifier: ^8.18.1
-        version: 8.18.1
       tsx:
         specifier: ^4.23.15
         version: 4.23.15
       vitest:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@25.6.0)(jsdom@30.1.1(@noble/hashes@2.4.0))(vite@8.4.2(@types/node@25.6.0)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
-      ws:
-        specifier: ^8.20.0
-        version: 8.21.0
 
   packages/sync-client:
     dependencies:
@@ -543,13 +509,6 @@ importers:
         version: 5.1.2(@types/node@25.6.0)(jsdom@30.1.1(@noble/hashes@2.4.0))(vite@8.4.2(@types/node@25.6.0)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
 
   packages/vault-crypto:
-    dependencies:
-      '@noble/post-quantum':
-        specifier: 0.7.1
-        version: 0.7.1
-      hash-wasm:
-        specifier: ^4.12.0
-        version: 4.12.0
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -566,21 +525,12 @@ importers:
       '@synch/sync-transport':
         specifier: workspace:*
         version: link:../../packages/sync-transport
-      '@synch/vault-crypto':
-        specifier: workspace:*
-        version: link:../../packages/vault-crypto
       '@types/node':
         specifier: ^25.6.0
         version: 25.6.0
-      '@types/ws':
-        specifier: ^8.18.1
-        version: 8.18.1
       vitest:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@25.6.0)(jsdom@30.1.1(@noble/hashes@2.4.0))(vite@8.4.2(@types/node@25.6.0)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
-      ws:
-        specifier: ^8.20.0
-        version: 8.21.0
 
 packages:
 
@@ -1971,16 +1921,8 @@ packages:
     resolution: {integrity: sha512-AnjFn0Jv92laAkvMrghlFZq4qQCIN/4DxFV/eooqtC2YTjB7kBeLMS2T9KJX4Dn+ZVXLOwK0lSgqDtx9gvxtiw==}
     engines: {node: '>= 20.19.0'}
 
-  '@noble/curves@2.4.0':
-    resolution: {integrity: sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew==}
-    engines: {node: '>= 20.19.0'}
-
   '@noble/hashes@2.4.0':
     resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
-    engines: {node: '>= 20.19.0'}
-
-  '@noble/post-quantum@0.7.1':
-    resolution: {integrity: sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q==}
     engines: {node: '>= 20.19.0'}
 
   '@oozcitak/dom@2.0.2':
@@ -4392,9 +4334,6 @@ packages:
   has-tostringtag@1.0.2:
     resolution: {integrity: sha512-NqADB8VjPFLM2V0VvHUewwwsw0ZWBaIdgo+ieHtK3hasLz4qeCRjYcqfB6AQrBggRKppKF8L52/VqdVsO47Dlw==}
     engines: {node: '>= 0.4'}
-
-  hash-wasm@4.12.0:
-    resolution: {integrity: sha512-+/2B2rYLb48I/evdOIhP+K/DD2ca2fgBjp6O+GBEnCDk2e4rpeXIK8GvIyRPjTezgmWn9gmKwkQjjx6BtqDHVQ==}
 
   hashery@1.5.1:
     resolution: {integrity: sha512-iZyKG96/JwPz1N55vj2Ie2vXbhu440zfUfJvSwEqEbeLluk7NnapfGqa7LH0mOsnDxTF85Mx8/dyR6HfqcbmbQ==}
@@ -7063,17 +7002,7 @@ snapshots:
 
   '@noble/ciphers@2.4.0': {}
 
-  '@noble/curves@2.4.0':
-    dependencies:
-      '@noble/hashes': 2.4.0
-
   '@noble/hashes@2.4.0': {}
-
-  '@noble/post-quantum@0.7.1':
-    dependencies:
-      '@noble/ciphers': 2.4.0
-      '@noble/curves': 2.4.0
-      '@noble/hashes': 2.4.0
 
   '@oozcitak/dom@2.0.2':
     dependencies:
@@ -9503,8 +9432,6 @@ snapshots:
   has-tostringtag@1.0.2:
     dependencies:
       has-symbols: 1.1.0
-
-  hash-wasm@4.12.0: {}
 
   hashery@1.5.1:
     dependencies:
