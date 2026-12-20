@@ -13,7 +13,7 @@ Only the Managed deployment loads `billing/managed.ts` and its Polar integration
 | `vault` | Account-level vault records, key wrappers, deletion and retention |
 | `sharing` | Organization membership, invitations, enrollment and access refresh |
 | `sync` | Token issuance, blob transfers, HTTP, WebSocket and coordinator messages |
-| `plugin-version` | Obsidian client version checks |
+| `plugin-version` | Minimum sync versions for the plugin and CLI, and the legacy plugin HTTP check |
 | `redirect` | Device flow redirects to a local client |
 
 [Composition](../composition/) connects the account database, services and
@@ -44,7 +44,7 @@ external provider. Use a feature directory when several files change together.
 | What happens at a deadline or for a particular role? | Pass values directly to [invitation policy](sharing/invitations/policy.test.ts) or [member policy](sharing/organizations/policy.test.ts). |
 | What happens if a dependency fails? | Supply a failing queue in [vault deletion](vault/delete-vault.test.ts). |
 | Do writes stay consistent? | Use the [migrated SQLite fixture](../../../test/helpers/account-db.ts) as in [sharing](sharing/sharing.test.ts). |
-| Does the deployed request path still work? | Run the [Cloudflare integration](../../../test/integration/) and [Node end-to-end](../../../test/self-host/) suites. |
+| Does the deployed request path still work? | Run the [Cloudflare integration](../../../test/integration/) and [Bun end-to-end](../../../test/self-host/) suites. |
 
 The [architecture tests](../../../test/unit/architecture.test.ts) check module
 imports, policy dependencies, engine boundaries and deployment isolation.

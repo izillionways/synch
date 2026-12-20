@@ -20,7 +20,7 @@ pub(crate) struct Host<T> {
     spellings: std::rc::Rc<roundtrip::aliases::Spellings>,
     pub cached: disk::Cache,
     cannot_compare: std::rc::Rc<Cell<bool>>,
-    tables: std::rc::Rc<store::fixture::Memory>,
+    tables: std::rc::Rc<crate::test_support::Memory>,
     next: std::rc::Rc<Cell<usize>>,
     device: &'static str,
 }
@@ -86,7 +86,7 @@ impl<T> ports::Stages<String> for Host<T> {
     }
 }
 
-impl<T> crate::vault::VaultContent for Host<T> {
+impl<T> sync_vault_io::VaultContent for Host<T> {
     type Reservation = encrypted::Reservation;
     async fn exists(&self, path: &str) -> Result<bool> {
         Ok(self.spellings.existing(&self.files, path).is_some())
@@ -117,7 +117,7 @@ impl payload::Host for Host<Downloads> {
         Ok(())
     }
     fn observe(&self, _: &(), _: f64) {}
-    async fn download(&self, id: &str, _: &()) -> Result<Vec<u8>> {
+    async fn download(&self, id: &str, _hold: crate::memory::Hold, _: &()) -> Result<Vec<u8>> {
         self.context
             .blobs
             .borrow()

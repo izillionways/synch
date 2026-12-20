@@ -4,14 +4,14 @@ use super::{BATCH, Entry, Scan, server_backed};
 use crate::{
     coordinator::{Resources, Watch},
     local::events::Events,
-    mutation::{Row, Update},
-    store::Op,
 };
 use std::collections::{HashMap, HashSet};
+use sync_vault_store::{Op, PushWrite, Row, StateRow, Update};
 
 #[derive(Default)]
 pub(super) struct Changes {
     updates: Vec<Update>,
+    canceled_settings: Vec<PushWrite>,
     clear_local: Vec<String>,
     canceled: Vec<(String, String)>,
     baselines: Vec<Update>,
@@ -31,6 +31,13 @@ impl Entry {
 impl Changes {
     pub(super) fn push(&mut self, update: Update) {
         self.updates.push(update);
+    }
+
+    pub(super) fn cancel_config_delete(&mut self, state: &StateRow) {
+        let mut next = state.clone();
+        next.dirty = None;
+        self.canceled_settings
+            .push(PushWrite::observed(Some(state.clone()), next.into(), false));
     }
 
     pub(super) fn cancel_delete(&mut self, entry: &Entry) {
@@ -86,41 +93,56 @@ impl Changes {
     }
 
     pub(super) fn plan(mut self, entries: &[Entry]) -> WritePlan {
-        let mut remaining = vec![];
-        let mut queued = HashSet::new();
-        for update in self.updates {
-            if update.dirty.is_some() {
-                queued.insert(update.entry_id.clone());
-            }
-            if let Some(&index) = self.positions.get(&update.entry_id) {
-                merge_edit(&mut self.baselines[index], update);
-            } else {
-                remaining.push(update);
-            }
+        if !self.canceled.is_empty() {
+            let queued: HashSet<_> = self
+                .updates
+                .iter()
+                .filter(|u| u.dirty.is_some())
+                .map(|u| &u.entry_id)
+                .collect();
+            self.canceled.retain(|(id, _)| !queued.contains(id));
         }
-        self.canceled.retain(|(id, _)| !queued.contains(id));
+        // Merge before compacting baselines: positions refer to the original indices.
+        if !self.positions.is_empty() {
+            self.updates.retain_mut(|update| {
+                if let Some(&index) = self.positions.get(&update.entry_id) {
+                    merge_edit(&mut self.baselines[index], std::mem::take(update));
+                    return false;
+                }
+                true
+            });
+        }
         self.baselines
             .retain(|u| self.positions.contains_key(&u.entry_id));
-
-        // Displaced owners must be restored together, even for a cycle larger
-        // than the ordinary batch size.
-        let mut batches = vec![];
-        if !self.baselines.is_empty() {
-            batches.push(Op::reconcile(&self.baselines));
-        }
-        batches.extend(remaining.chunks(BATCH).map(Op::reconcile));
-        let updates = self.baselines.iter().chain(&remaining);
-        let ids: HashSet<_> = updates.clone().map(|u| &u.entry_id).collect();
+        let updates = self.baselines.iter().chain(&self.updates);
+        let mut ids: HashSet<_> = updates.clone().map(|u| u.entry_id.clone()).collect();
         let mut paths = self.displaced_paths;
+        for write in &self.canceled_settings {
+            ids.insert(write.next.entry_id.clone());
+            paths.extend(write.next.base.path.iter().cloned());
+        }
         if !ids.is_empty() {
             for entry in entries.iter().filter(|e| ids.contains(&e.entry_id)) {
                 paths.extend(entry.paths().cloned());
             }
             paths.extend(updates.filter_map(|u| u.local.as_ref()?.path.clone()));
         }
+        // Move rows into the write plan only after collecting the full lock set.
+        // Displaced owners must stay together even across a batch boundary.
+        let mut batches = Vec::with_capacity(self.updates.len().div_ceil(BATCH) + 1);
+        if !self.baselines.is_empty() {
+            batches.push(crate::mutation::reconcile(self.baselines));
+        }
+        let mut updates = self.updates.into_iter();
+        while updates.len() > 0 {
+            batches.push(crate::mutation::reconcile(updates.by_ref().take(BATCH)));
+        }
+        if !self.canceled_settings.is_empty() {
+            batches.push(Op::CommitPush(self.canceled_settings));
+        }
         WritePlan {
             resources: Resources {
-                entries: ids.into_iter().cloned().collect(),
+                entries: ids.into_iter().collect(),
                 paths,
             },
             clear_local: self.clear_local,
@@ -164,7 +186,12 @@ impl WritePlan {
             .await
             .ok_or_else(|| io.stale())?;
         let clears = self.clear_local.into_iter().map(Op::ClearLocal);
-        for op in clears.chain(self.batches) {
+        for (index, op) in clears.chain(self.batches).enumerate() {
+            // Each host transaction has ended. Retain the scan lock and recheck
+            // the attachment before issuing another write.
+            if index != 0 {
+                io.yield_if_needed().await?;
+            }
             before_write()?;
             io.local().commit(op).await?;
         }

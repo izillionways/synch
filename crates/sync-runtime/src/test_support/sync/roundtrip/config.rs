@@ -1,8 +1,9 @@
 //! Exercise config restores against the same encrypted server and store as normal sync.
 use super::selection::DeviceRules;
 use super::*;
-use crate::{blob, rules::PathRules, store::EntryRow, vault};
+use crate::{blob, rules::PathRules};
 use sync_content::ports;
+use sync_vault_store::EntryRow;
 
 impl ports::Hash for Device {
     type Error = String;
@@ -50,10 +51,12 @@ impl operations::config::Vault for Device {
         Ok(&self.disk().gate)
     }
     async fn remove(&self, path: &str) -> Result<()> {
-        vault::remove(&self.disk().writer, path).await.map(drop)
+        sync_vault_io::remove(&self.disk().writer, path)
+            .await
+            .map(drop)
     }
     async fn create(&self, path: &str, bytes: &Vec<u8>) -> Result<bool> {
-        vault::create(
+        sync_vault_io::create(
             &self.disk().writer,
             path,
             bytes,
@@ -62,7 +65,7 @@ impl operations::config::Vault for Device {
         .await
     }
     async fn write(&self, path: &str, bytes: &Vec<u8>) -> Result<()> {
-        vault::write(&self.disk().writer, path, bytes).await
+        sync_vault_io::write(&self.disk().writer, path, bytes).await
     }
     type Tables = Disk;
     fn tables(&self) -> &Disk {

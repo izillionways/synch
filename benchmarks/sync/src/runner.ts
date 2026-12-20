@@ -34,6 +34,29 @@ export async function runSample(root: string, runtime: Runtime, scenario: Scenar
   const sample: Sample = { rehearsal, status: "failed", preparationPhasesMs, preparationMs: 0, verificationMs: 0, metrics: null, error: null, fixture: null, policy: null };
   try {
     signal?.throwIfAborted();
+    if (scenario.operation === "reconcile") {
+      if (runtime !== "self-host" || measuredClient !== "node-wasm") throw new Error("Reconcile requires Node/Wasm");
+      const fixture = await materialize(scenario.fixture, directory);
+      finishPhase("fixture");
+      const files = fixture.entries.length;
+      const changedBytes = scenario.fixture === "reopen-unchanged-10k" ? 0 : fixture.bytes;
+      sample.fixture = { fingerprint: fixture.fingerprint, files, bytes: fixture.bytes, changedBytes };
+      signal?.throwIfAborted();
+      const worker = new Worker();
+      workers.add(worker);
+      type Result = Awaited<ReturnType<typeof import("./reconcile").measureReconcile>>;
+      const { preparationMs, verificationMs, ...metrics } = await worker.call<Result>({ type: "reconcile", directory, fixture, widths: scenario.widths });
+      measured = true;
+      sample.preparationMs = preparationPhasesMs.fixture! + preparationMs;
+      const seconds = metrics.totalMs / 1000;
+      sample.metrics = { ...metrics, filesPerSec: files / seconds, effectiveMiBPerSec: metrics.readBytes / 1024 ** 2 / seconds };
+      verificationStart = performance.now();
+      await verifyVault(fixture, new FilesystemVault(directory), false);
+      signal?.throwIfAborted();
+      sample.verificationMs = verificationMs + performance.now() - verificationStart;
+      sample.status = "passed";
+      return sample;
+    }
     server = await startServer(runtime, root, template);
     finishPhase("server");
     signal?.throwIfAborted();
@@ -61,8 +84,7 @@ export async function runSample(root: string, runtime: Runtime, scenario: Scenar
       sample.policy = session.policy;
       // Account for authenticated-encryption overhead and incremental history conservatively.
       const bytesNeeded = fixture.bytes * (scenario.operation === "incremental" ? 2 : 1) + fixture.entries.length * 1024;
-      if ((session.policy.storageLimitBytes > 0 && bytesNeeded > session.policy.storageLimitBytes) ||
-          (session.policy.maxFileSizeBytes > 0 && fixture.entries.some(e => e.size + 1024 > session.policy.maxFileSizeBytes))) throw new Error("Fixture exceeds advertised server policy");
+      if (session.policy.storageLimitBytes > 0 && bytesNeeded > session.policy.storageLimitBytes) throw new Error("Fixture exceeds advertised server policy");
       return worker;
     };
     let seed: Worker | undefined;

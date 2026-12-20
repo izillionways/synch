@@ -173,7 +173,7 @@ impl<H: FileHost> FileOperation<H> {
     }
 
     pub fn device(&self, path: &str) -> Result<bool, H::Error> {
-        Ok(self.deferred && self.select(path, false)?.excluded_by_device)
+        Ok(self.deferred && self.host.current_rules()?.rules.excluded_by_device(path))
     }
 
     pub fn excludes_upload(&self, path: &str) -> Result<bool, H::Error> {
@@ -241,8 +241,16 @@ impl<H: FileHost> FileOperation<H> {
 }
 
 impl<H: FileHost> crate::reconcile::ScanRules<H::Error> for FileOperation<H> {
+    fn managed_config(&self, path: &str) -> Result<bool, H::Error> {
+        Ok(matches!(
+            self.config_path(path)?,
+            crate::rules::ConfigPath::Enabled | crate::rules::ConfigPath::Disabled
+        ))
+    }
     fn included(&self, path: &str) -> Result<bool, H::Error> {
-        Ok(self.select(path, false)?.included)
+        let rules = self.host.current_rules()?;
+        Ok(rules.rules.included(path)
+            && rules.rules.config_path(path) != crate::rules::ConfigPath::Private)
     }
     fn device(&self, path: &str) -> Result<bool, H::Error> {
         self.device(path)
@@ -265,6 +273,14 @@ impl<H: FileHost> crate::push::workspace::FilePolicy<H::Error> for FileOperation
 }
 
 impl<H: FileHost> crate::push::adapter::Policy<H::Error> for FileOperation<H> {
+    fn watch_push(&self, generation: u64, admission: &Rc<crate::push::admission::Admission>) {
+        self.host
+            .operations()
+            .scheduler
+            .schedule
+            .borrow_mut()
+            .watch_push(generation, admission);
+    }
     fn should_yield(&self, generation: u64) -> bool {
         self.host
             .operations()

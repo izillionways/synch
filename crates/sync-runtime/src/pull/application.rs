@@ -102,6 +102,8 @@ pub enum Write {
         pending: Option<String>,
         /// Keep the replaced text so a later conditional write can compare it.
         text: bool,
+        /// The original stays on the host filesystem until commit.
+        capture: bool,
     },
     Replace {
         entry_id: String,
@@ -127,7 +129,7 @@ pub enum Write {
         mutation_id: String,
     },
 }
-pub use crate::store::RemoteRow as Remote;
+pub use sync_vault_store::RemoteRow as Remote;
 
 // A preparation can observe the same path when planning and when capturing
 // conflict bytes. Conflicting observations require a fresh plan under the lock.

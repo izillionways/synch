@@ -1,9 +1,8 @@
 //! Capture a store and its coordinator together, before calling platform code.
-use super::{SyncRuntime, activity};
+use super::SyncRuntime;
 use crate::{
     SessionStore, coordinator,
     operations::{Runtime, config},
-    push::blocked,
     scheduler::connection::Socket,
 };
 
@@ -12,34 +11,11 @@ impl<S: Socket, T: SessionStore<Error = S::Error>> SyncRuntime<S, T> {
         &self,
         host: &impl Runtime<Error = S::Error>,
         ids: Option<Vec<String>>,
-        open: impl FnOnce(T) -> V,
+        open: impl FnOnce(T, crate::scheduler::StoreWatch) -> V,
     ) -> Result<usize, S::Error> {
         let attachment = self.attachment()?;
         let check = || attachment.watch.check(|| host.store_changed("local work"));
-        let vault = open(attachment.store);
+        let vault = open(attachment.store, attachment.watch.clone());
         config::apply(&attachment.state, &vault, ids, check).await
-    }
-
-    pub async fn unblock<O: coordinator::Store<Error = S::Error>>(
-        &self,
-        progress: &impl activity::Host<T, Error = S::Error>,
-        changes: &blocked::Changes,
-        prepare: impl FnOnce(&T) -> (O, u64),
-    ) -> Result<(), S::Error> {
-        self.activity(progress, activity::Kind::Local, async |_| {
-            let attachment = self.attachment()?;
-            let (owners, limit) = attachment
-                .watch
-                .call(T::changed, || Ok(prepare(&attachment.store)))?;
-            blocked::unblock(
-                &attachment.state,
-                &owners,
-                attachment.store.tables(),
-                limit,
-                changes,
-            )
-            .await
-        })
-        .await
     }
 }

@@ -6,7 +6,7 @@ import {
 } from "../../../../../test/helpers/sqlite-coordinator";
 import { decideBlobCollection } from "../../domain/blobs/gc-policy";
 import { claimForDeletion, eligibleClaims, settleDeletion } from "../../application/blobs/accounting";
-import { blobAvailability } from "../../application/blobs/references";
+import { canReadBlob } from "../../application/blobs/references";
 import type { BlobState } from "../../domain/blobs/model";
 
 afterEach(closeAllTestSqliteCoordinators);
@@ -74,10 +74,10 @@ describe("SQL and domain GC contract", () => {
 								hasCurrentReference: facts.hasCurrentReference,
 								hasRetainedHistory: facts.hasRetainedHistory,
 							});
-							const read = blobAvailability(stores, id, now);
+							const read = canReadBlob(stores, id, now);
 							const readable = state === "live" || state === "staged" ||
 								(state === "pending_delete" && (current || facts.hasRetainedHistory));
-							expect(read === "available").toBe(readable);
+							expect(read).toBe(readable);
 							const unpinned = !current && !facts.hasRetainedHistory;
 							const collectible = unpinned &&
 								(state === "staged" || state === "pending_delete") &&
@@ -98,8 +98,8 @@ describe("SQL and domain GC contract", () => {
 		});
 		const ids = Array.from({ length: count }, (_, i) => testId(`blob-${i}`));
 		expect(eligibleClaims(unitOfWork.stores.gc, ids, now, now + 1).sort()).toEqual(withRetries.sort());
-		const claims = unitOfWork.run(stores => claimForDeletion(stores, ids, now));
-		expect(claims.sort()).toEqual(expected.sort());
+		const claims = unitOfWork.run(stores => claimForDeletion(stores, ids, id => `vault/${id}`, now));
+		expect(claims.map(c => c.blobId).sort()).toEqual(expected.sort());
 		const deleted = unitOfWork.run(stores => settleDeletion(stores, claims));
 		expect(deleted.map((row) => row.blobId).sort()).toEqual(expected);
 		expect(unitOfWork.stores.state.readStorageUsedBytes()).toBe(
@@ -131,7 +131,7 @@ describe("SQL and domain GC contract", () => {
 		const { gc } = unitOfWork.stores;
 		const first = gc.dueBlobIds(2, 10, 2);
 		expect(first).toHaveLength(10);
-		expect(unitOfWork.run(stores => claimForDeletion(stores, first, 2))).toEqual([]);
+		expect(unitOfWork.run(stores => claimForDeletion(stores, first, id => `vault/${id}`, 2))).toEqual([]);
 		const next = gc.dueBlobIds(2, 1, 2);
 		expect(eligibleClaims(gc, next, 2)).toEqual([testId("blob-10")]);
 	});

@@ -3,16 +3,17 @@ import { env } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { expect, it, vi } from "vitest";
+import { verifyV3Migration } from "../../helpers/v3-migration";
 import migrations from "../../../drizzle-do/migrations";
 import { DurableCoordinatorStorage } from "../../../src/deploy/runtimes/cloudflare/durable-object-storage";
 import { DurableObjectCoordinatorStorageHandle } from "../../../src/deploy/runtimes/cloudflare/storage-handle";
 import { SqliteCoordinatorUnitOfWork } from "../../../src/server/engine/adapters/sqlite/unit-of-work";
 
-async function installLegacySchema(storage: DurableObjectStorage) {
+async function installLegacySchema(storage: DurableObjectStorage, version = 8) {
 	// The constructor initialized this fresh test object at the latest schema.
 	await storage.deleteAll();
 	await migrate(drizzle(storage), {
-		journal: { entries: migrations.journal.entries.slice(0, 9) },
+		journal: { entries: migrations.journal.entries.slice(0, version + 1) },
 		migrations: migrations.migrations,
 	});
 }
@@ -96,5 +97,50 @@ it("logs the failed migration and SQLite constraint, rolls back and permits retr
 		} finally {
 			log.mockRestore();
 		}
+	});
+});
+
+it("upgrades a populated 0009 Durable Object and purges shared pages with foreign keys enabled", async () => {
+	const stub = env.SYNC_COORDINATOR.getByName(crypto.randomUUID());
+	await runInDurableObject(stub, async (_instance, state) => {
+		await installLegacySchema(state.storage, 9);
+		await verifyV3Migration(
+			new DurableObjectCoordinatorStorageHandle(state.storage),
+			new DurableCoordinatorStorage(state),
+		);
+		expect(state.storage.sql.exec("SELECT max(created_at) AS version FROM __drizzle_migrations").one())
+			.toEqual({ version: migrations.journal.entries.at(-1)?.when });
+	});
+});
+
+it("preserves upload and read pins while replacing the shared transfer index on 0010", async () => {
+	const stub = env.SYNC_COORDINATOR.getByName(crypto.randomUUID());
+	await runInDurableObject(stub, async (_instance, state) => {
+		await installLegacySchema(state.storage, 10);
+		const { stores } = new SqliteCoordinatorUnitOfWork(new DurableObjectCoordinatorStorageHandle(state.storage));
+		const writer = crypto.randomUUID();
+		const reader = crypto.randomUUID();
+		for (const id of [writer, reader]) stores.blobs.persistStage(id, { now: 1, sizeBytes: 10, deleteAfter: 2 });
+		const owner = { localVaultId: crypto.randomUUID(), userId: "user", entryId: crypto.randomUUID(), expiresAt: 10 };
+		const transferId = crypto.randomUUID();
+		const readId = crypto.randomUUID();
+		expect(stores.uploads.insert({
+			...owner, rootId: writer, transferId, mutationId: crypto.randomUUID(), baseRevision: 0,
+			memberKind: null, expectedMembers: 0, requestHash: new Uint8Array(32),
+			phase: "sealed", missingCount: 0,
+		})).toBe(true);
+		expect(stores.leases.insertRead({ ...owner, rootId: reader, readId, revision: 1 })).toBe(true);
+
+		await new DurableCoordinatorStorage(state).migrate();
+		const pinned = (id: string, now: number) => stores.gc.readCandidates([id], now)[0].hasActiveTransfer;
+		for (const id of [writer, reader]) {
+			expect(pinned(id, 9)).toBe(true);
+			expect(pinned(id, 10)).toBe(false);
+		}
+		stores.uploads.commit(transferId, 9);
+		expect(pinned(writer, 9)).toBe(false);
+		expect(pinned(reader, 9)).toBe(true);
+		stores.leases.closePin(readId, 9, "read");
+		expect(pinned(reader, 9)).toBe(false);
 	});
 });

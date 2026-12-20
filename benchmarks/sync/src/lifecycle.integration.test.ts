@@ -2,12 +2,12 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { signUp } from "@synch/sync-testkit/account";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { startServer } from "@synch/sync-testkit/server";
 import { Worker } from "./worker";
 import { runSample } from "./runner";
 import { root } from "./cli";
-import { scenarios } from "./profiles";
+import { scenarios, selectScenarios } from "./profiles";
 
 it("reaps a failed client worker and supports repeated disposal", async () => {
   const worker = new Worker();
@@ -17,7 +17,7 @@ it("reaps a failed client worker and supports repeated disposal", async () => {
   await worker.close();
   expect(() => process.kill(pid, 0)).toThrow();
 });
-for (const runtime of ["node", "cloudflare"] as const) it(`closes ${runtime} server, releases its port and reaps its launcher`, async () => {
+for (const runtime of ["self-host", "cloudflare"] as const) it(`closes ${runtime} server, releases its port and reaps its launcher`, async () => {
   const server = await startServer(runtime, root);
   expect((await fetch(`${server.baseUrl}/health`)).ok).toBe(true);
   await server.close();
@@ -44,18 +44,20 @@ it("serves the prepared Cloudflare assets and starts each sample with an empty a
 it("records an interrupted sample as failed and permits a subsequent isolated run", async () => {
   const controller = new AbortController();
   controller.abort(new Error("intentional lifecycle verification"));
-  const failed = await runSample(root, "node", scenarios[3], false, controller.signal);
+  const failed = await runSample(root, "self-host", scenarios[3], false, controller.signal);
   expect(failed.status).toBe("failed");
   expect(failed.metrics).toBeNull();
-  const passed = await runSample(root, "node", scenarios[3], false);
+  const passed = await runSample(root, "self-host", scenarios[3], false);
   expect(passed.status).toBe("passed");
+  expect(passed.metrics?.admissionGrants).toBeGreaterThan(0);
+  expect(passed.metrics?.peakChargedBytes).toBeGreaterThan(0);
 });
 
 it("kills a timed-out sync worker while leaving the owned server available for cleanup", async () => {
   const { createVault } = await import("@synch/sync-testkit/account");
 
   const directory = await mkdtemp(join(tmpdir(), "synch-timeout-test-"));
-  const server = await startServer("node", root);
+  const server = await startServer("self-host", root);
   const worker = new Worker();
   try {
     const cookie = await signUp(server.baseUrl), vault = await createVault(server.baseUrl, cookie);
@@ -67,3 +69,28 @@ it("kills a timed-out sync worker while leaving the owned server available for c
     expect((await fetch(`${server.baseUrl}/health`)).ok).toBe(true);
   } finally { await worker.close(); await server.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+for (const id of ["initial-notes-1k", "reopen-unchanged-10k"]) {
+  it(`runs and verifies ${id} locally in an isolated worker`, async () => {
+    const [scenario] = selectScenarios("reconcile", id);
+    const sample = await runSample(root, "self-host", scenario, false);
+    expect(sample.error).toBeNull();
+    expect(sample.status).toBe("passed");
+    expect(sample.policy).toBeNull();
+    expect(sample.preparationPhasesMs?.server).toBeUndefined();
+    const initial = id === "initial-notes-1k";
+    expect(sample.metrics).toMatchObject({
+      filesScanned: initial ? 1000 : 10000,
+      filesQueuedForUpsert: initial ? 1000 : 0,
+      filesQueuedForDelete: 0,
+      readBytes: initial ? 4096000 : 0,
+    });
+    expect(sample.metrics?.totalMs).toBeGreaterThan(0);
+    for (const key of ["preStatSumMs", "readSumMs", "digestSumMs", "postStatSumMs"] as const) {
+      if (initial) expect(sample.metrics?.[key]).toBeGreaterThan(0);
+      else expect(sample.metrics?.[key]).toBe(0);
+    }
+    expect(sample.metrics?.hashingMs).toBeDefined();
+    expect(sample.metrics?.commitMs).toBeDefined();
+  });
+}

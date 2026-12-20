@@ -4,8 +4,6 @@ on:
   workflow_dispatch:
   pull_request:
     paths: &api-inputs
-      - "tests/sync-e2e/docker/**"
-      - ".github/workflows/sync-docker-upgrade.yml"
       - "apps/api/**"
       - "packages/**"
       - ".github/scripts/update-vault-crypto.sh"
@@ -16,6 +14,7 @@ on:
       - "rust-toolchain.toml"
       - "scripts/build-sync-wasm.mjs"
       - ".github/actions/setup-sync-wasm/**"
+      - ".bun-version"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
@@ -25,6 +24,8 @@ on:
       - ".github/workflows/api-ci.yml"
       - ".github/workflows/api-deploy.yml"
       - ".github/workflows/api-image.yml"
+      - ".github/workflows/sync-docker-upgrade.yml"
+      - "tests/sync-e2e/docker/**"
       - ".github/scripts/promote-api-image*.mjs"
       - ".dockerignore"
       - ".github/actions/detect-affected/action.yml"
@@ -46,7 +47,6 @@ jobs:
     runs-on: ubuntu-latest
 
     outputs:
-      docker-affected: ${{ steps.affected.outputs.affected == 'true' || steps.docker.outputs.changed == 'true' }}
       vault-affected: ${{ steps.vault.outputs.affected }}
       api-affected: ${{ steps.affected.outputs.affected }}
 
@@ -61,7 +61,7 @@ jobs:
         uses: ./.github/actions/detect-affected
         with:
           package-dir: apps/api
-          full-run-paths: .github/scripts/update-vault-crypto.sh .cargo .github/scripts/promote-api-image*.mjs .github/workflows/api-ci.yml .github/workflows/api-deploy.yml .github/workflows/api-image.yml .dockerignore .github/actions/detect-affected/action.yml packages/vault-crypto crates/vault-crypto Cargo.toml Cargo.lock rust-toolchain.toml scripts/build-sync-wasm.mjs .github/actions/setup-sync-wasm scripts/sync-api-lockfile.mjs scripts/api-lockfile
+          full-run-paths: .github/scripts/update-vault-crypto.sh .cargo .github/scripts/promote-api-image*.mjs .github/workflows/api-ci.yml .github/workflows/api-deploy.yml .github/workflows/api-image.yml .github/workflows/sync-docker-upgrade.yml tests/sync-e2e/docker .dockerignore .github/actions/detect-affected/action.yml packages/vault-crypto crates/vault-crypto Cargo.toml Cargo.lock rust-toolchain.toml scripts/build-sync-wasm.mjs .github/actions/setup-sync-wasm scripts/sync-api-lockfile.mjs scripts/api-lockfile
 
       - id: vault
         if: steps.affected.outputs.affected == 'true'
@@ -75,16 +75,6 @@ jobs:
                apps/api/scripts/build-vault-crypto.mjs apps/api/web/vendor apps/api/package.json \
                package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json .github/workflows/api-ci.yml; then
             echo "affected=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - id: docker
-        if: steps.affected.outputs.affected == 'false'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          paths=$(git diff --name-only --no-renames "$BASE" HEAD -- tests/sync-e2e/docker .github/workflows/sync-docker-upgrade.yml)
-          if [[ -n "$paths" ]]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
   prepare:
@@ -147,6 +137,9 @@ jobs:
           node-version: 24
           cache: pnpm
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
       - run: pnpm install --frozen-lockfile
 
       - uses: ./.github/actions/setup-sync-wasm
@@ -167,7 +160,7 @@ jobs:
 
       - run: pnpm -C apps/api test:unit
 
-  node-e2e:
+  bun-e2e:
     needs: [detect, prepare]
     if: needs.detect.outputs.api-affected == 'true'
     runs-on: ubuntu-latest
@@ -184,13 +177,16 @@ jobs:
           node-version: 24
           cache: pnpm
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
       - run: pnpm install --frozen-lockfile
 
       - uses: ./.github/actions/setup-sync-wasm
         with:
           build: "true"
 
-      - run: pnpm -C apps/api test:e2e:node
+      - run: pnpm -C apps/api test:e2e:bun
 
   cloudflare-integration:
     needs: [detect, prepare]
@@ -215,7 +211,7 @@ jobs:
         with:
           build: "true"
 
-      # The Node tests used to prepare these assets in the sequential job.
+      # This job runs in parallel with self-hosted tests and needs its own assets.
       - run: pnpm -C apps/api build:public
 
       - run: pnpm -C apps/api test:integration:cloudflare
@@ -247,8 +243,8 @@ jobs:
         with:
           build: "true"
 
-      - name: Build Node artifact
-        run: pnpm -C apps/api build:node
+      - name: Build Bun artifact
+        run: pnpm -C apps/api build:bun
 
       - name: Build Cloudflare community artifact
         run: pnpm -C apps/api build:cloudflare:community
@@ -271,32 +267,25 @@ jobs:
 
   docker-upgrade:
     needs: [detect, prepare]
-    if: needs.detect.outputs.docker-affected == 'true'
+    if: needs.detect.outputs.api-affected == 'true'
     uses: ./.github/workflows/sync-docker-upgrade.yml
     with:
       ref: ${{ needs.prepare.outputs.sha }}
-    permissions:
-      contents: read
 
   # Preserve the existing api check name while collecting every parallel result.
   api:
-    needs: [detect, prepare, checks, node-e2e, cloudflare-integration, build, docker-upgrade]
+    needs: [detect, prepare, checks, bun-e2e, cloudflare-integration, build, docker-upgrade]
     if: always()
     runs-on: ubuntu-latest
 
     steps:
       - name: Require all API checks to pass
         env:
-          DOCKER_AFFECTED: ${{ needs.detect.outputs.docker-affected }}
-          DOCKER_RESULT: ${{ needs.docker-upgrade.result }}
           DETECT_RESULT: ${{ needs.detect.result }}
           API_AFFECTED: ${{ needs.detect.outputs.api-affected }}
           CHECK_RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           test "$DETECT_RESULT" = success
-          if [ "$DOCKER_AFFECTED" = true ]; then
-            test "$DOCKER_RESULT" = success
-          fi
           if [ "$API_AFFECTED" = false ]; then
             echo "API is unaffected."
             exit 0

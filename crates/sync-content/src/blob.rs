@@ -1,7 +1,9 @@
 //! Whole-file v2 reads and sizing shared by sync, preview and recovery.
 //! Only remote callers need a fetcher. File bytes stay in host buffers.
 
+mod reader;
 mod size;
+pub use reader::{ContentReader, ReadRequest, VerifiedRead};
 pub use size::{LogicalBytes, StoredBytes, WholeV2Sizes, WorkingBytes};
 
 use sync_platform::Crypto;
@@ -27,6 +29,17 @@ pub struct Verified<B> {
 /// Installation requires a verified payload. Its only constructor is the
 /// successful digest check on an authenticated envelope.
 pub struct VerifiedContent<B>(B);
+
+impl<C: Crypto> crate::v3::VaultCipher<'_, C> {
+    /// Bind a direct download to the digest authenticated by its revision.
+    pub async fn open_direct(
+        &self,
+        block: crate::v3::Block,
+        sealed: &C::Bytes,
+    ) -> Result<VerifiedContent<C::Bytes>, crate::crypto::Error<C::Error>> {
+        self.open_block(block, sealed).await.map(VerifiedContent)
+    }
+}
 
 impl<B> VerifiedContent<B> {
     pub fn bytes(&self) -> &B {
@@ -87,16 +100,25 @@ pub async fn download<F: Fetch>(
     mismatch: &str,
     keep_ciphertext: bool,
 ) -> Result<Verified<F::Bytes>, F::Error> {
-    let encrypted = fetch.download(blob_id).await?;
-    let content = decrypt(fetch.cipher(), &encrypted, blob_id, expected, F::invalid).await?;
-    // Drop the envelope before hashing unless the caller keeps it.
-    let ciphertext = keep_ciphertext.then_some(encrypted);
-    let (hash, verified) = content
-        .verify(|bytes| fetch.hash(bytes), || F::invalid(mismatch))
-        .await?;
+    let result = ContentReader {
+        hold: crate::memory::Hold::current(),
+        host: fetch,
+        cipher: F::cipher,
+        invalid: F::invalid,
+    }
+    .read(
+        ReadRequest {
+            reference: crate::ContentRef::WholeV2(blob_id),
+            expected_hash: expected,
+            retain_ciphertext: |bytes| keep_ciphertext.then_some(bytes),
+        },
+        async |id| fetch.download(id).await,
+        || F::invalid(mismatch),
+    )
+    .await?;
     Ok(Verified {
-        bytes: verified.into_bytes(),
-        hash,
-        ciphertext,
+        bytes: result.content.into_bytes(),
+        hash: result.hash,
+        ciphertext: result.ciphertext,
     })
 }

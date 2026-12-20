@@ -3,7 +3,7 @@ import { Notice, Platform, Plugin, PluginSettingTab, type SettingDefinitionItem,
 
 import { t } from "./i18n";
 import { registerSynchAccountCommands, registerSynchCommands } from "./ui/commands";
-import { SynchFileSizeBlockedDecorator } from "./ui/file-size/file-size-blocked-decorator";
+import { SynchBlockedFileDecorator } from "./ui/blocked-files/blocked-file-decorator";
 import { SynchOpenFilePresence } from "./ui/presence/open-file-presence";
 import { SynchMobileStatusIndicator } from "./ui/status/mobile-status-indicator";
 import { SynchPluginController } from "./app/plugin-controller";
@@ -34,7 +34,7 @@ export default class SynchPlugin extends Plugin {
   private controller: SynchPluginController | null = null;
   private startupSyncNotice: Notice | null = null;
   private waitingForStartupTransfer = false;
-  private fileSizeBlockedDecorator: SynchFileSizeBlockedDecorator | null = null;
+  private blockedFileDecorator: SynchBlockedFileDecorator | null = null;
   private openFilePresence: SynchOpenFilePresence | null = null;
   private mobileStatusIndicator: SynchMobileStatusIndicator | null = null;
   private statusBar: SynchStatusBar | null = null;
@@ -79,6 +79,9 @@ export default class SynchPlugin extends Plugin {
     await controller.initialize(layoutReady);
     if (this.controller !== controller) return;
 
+    // Record connectivity changes even while the layout and authentication are pending.
+    this.registerDomEvent(window, "online", () => controller.queueAutoSyncResume());
+
     if (controller.isSyncEnabled() && controller.hasConnectedRemoteVault() && controller.getSyncState() !== "update_required") {
       this.startupSyncNotice = new Notice(t("sync.state.syncing"), 0);
       const spinner = this.startupSyncNotice.messageEl.createSpan({ cls: "synch-sync-spinner", prepend: true });
@@ -102,8 +105,8 @@ export default class SynchPlugin extends Plugin {
       this.statusBar = new SynchStatusBar(this, controller);
       this.statusBar.initialize();
     }
-    this.fileSizeBlockedDecorator = new SynchFileSizeBlockedDecorator(this, controller);
-    this.fileSizeBlockedDecorator.initialize();
+    this.blockedFileDecorator = new SynchBlockedFileDecorator(this, controller);
+    this.blockedFileDecorator.initialize();
     this.openFilePresence = new SynchOpenFilePresence(this, controller);
     this.openFilePresence.initialize();
 
@@ -119,7 +122,7 @@ export default class SynchPlugin extends Plugin {
       this.registerConflictViewEvents(controller);
       void this.startSync(controller);
       void controller.ensureVersionHistoryPane();
-      void this.fileSizeBlockedDecorator?.refresh();
+      void this.blockedFileDecorator?.refresh();
       void this.openFilePresence?.syncSession();
     });
   }
@@ -136,7 +139,7 @@ export default class SynchPlugin extends Plugin {
       if (!await controller.waitForStartup()) return;
       registerSynchAccountCommands(this, controller);
       this.registerConnectivityEvents(controller);
-      await controller.ensureAutoSyncState();
+      await controller.startInitialSync();
       // Realtime startup can return while the opening remote pull is still running.
       if (this.controller === controller && this.startupSyncNotice) {
         this.waitingForStartupTransfer = this.hasActiveStartupTransfer(controller);
@@ -177,7 +180,6 @@ export default class SynchPlugin extends Plugin {
       controller.queueAutoSyncResume();
     };
 
-    this.registerDomEvent(window, "online", resume);
     this.registerDomEvent(window, "focus", resume);
     this.registerDomEvent(activeDocument, "visibilitychange", () => {
       if (activeDocument.visibilityState === "visible") {
@@ -213,21 +215,26 @@ export default class SynchPlugin extends Plugin {
   }
 
   private refreshUi(): void {
-    if (this.startupSyncNotice && this.controller?.getSyncState() === "update_required") {
-      this.hideStartupSyncNotice();
+    if (this.startupSyncNotice) {
+      const state = this.controller?.getSyncState();
+      if (state === "update_required" || state === "paused") this.hideStartupSyncNotice();
     }
     this.settingsTab?.refresh();
+    this.refreshStatusIndicators();
+  }
+
+  private refreshStatusIndicators(): void {
     this.mobileStatusIndicator?.refresh();
     this.statusBar?.refresh();
   }
 
   private handleUiEvent(event: SynchUiEvent): void {
     this.settingsTab?.handleUiEvent(event);
-    this.mobileStatusIndicator?.refresh();
-    this.statusBar?.refresh();
-
-    if (event.type === "file-size-blocked-changed") {
-      this.fileSizeBlockedDecorator?.queueRefresh();
+    if (event.type === "sync-status-changed" || event.type === "storage-status-changed") {
+      this.refreshStatusIndicators();
+    }
+    if (event.type === "blocked-file-changed") {
+      this.blockedFileDecorator?.queueRefresh();
     }
     if (event.type === "sync-status-changed") {
       if (this.waitingForStartupTransfer && this.controller && !this.hasActiveStartupTransfer(this.controller)) {

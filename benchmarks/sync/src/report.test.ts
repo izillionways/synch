@@ -1,22 +1,22 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import { median, assertComparable, validateReport, renderReport, successful, type Report } from "./report";
 import { scenarios, selectScenarios } from "./profiles";
 import { options } from "./cli";
 import { SyncMetrics } from "./metrics";
 function report(): Report {
   return {
-    schemaVersion: 1, kind: "run", runtime: "node", definition: "a".repeat(64),
+    schemaVersion: 1, kind: "run", runtime: "self-host", definition: "a".repeat(64),
     source: { commit: "b".repeat(40), dirtyHash: null, lockfile: "c".repeat(64) }, environment: { node: "v24" },
     options: { iterations: 1, warmup: 0, isolation: "fresh-process/prepared-session" },
     scenarios: [{ scenario: scenarios[0], samples: [{ rehearsal: false, status: "passed", error: null, preparationMs: 10, verificationMs: 5,
-      fixture: { fingerprint: "d".repeat(64), files: 1, bytes: 100, changedBytes: 100 }, policy: { storageLimitBytes: 0, maxFileSizeBytes: 0 },
+      fixture: { fingerprint: "d".repeat(64), files: 1, bytes: 100, changedBytes: 100 }, policy: { storageLimitBytes: 0 },
       metrics: { ...new SyncMetrics().snapshot(), totalMs: 100, pageRequests: 1, downloadRequests: 1, downloadedBytes: 100 },
     }] }],
   };
 }
 describe("durable comparison results", () => {
-  it("defaults to both smoke clients on Node and preserves explicit server selection", () => {
-    expect(options([])).toMatchObject({ runtime: "node", iterations: 1 });
+  it("defaults to both smoke clients on the self-hosted API and preserves explicit server selection", () => {
+    expect(options([])).toMatchObject({ runtime: "self-host", iterations: 1 });
     expect(options([], true).iterations).toBe(3);
     expect(options([]).groups.map(g => [g.client, g.scenario.id])).toEqual([
       ["node-wasm", "pull-notes-no-delay"], ["node-wasm", "push-mixed-no-delay"],
@@ -72,6 +72,38 @@ describe("durable comparison results", () => {
     sample.preparationPhasesMs.server = -1;
     expect(() => validateReport(value)).toThrow();
   });
+  it("renders comparisons with optional scheduling peaks and stage timings", () => {
+    const base = report(), candidate = report();
+    const metrics = candidate.scenarios[0].samples[0].metrics!;
+    const scheduling = {
+      peakCpuJobs: 1, peakDiskReads: 1, peakHttpRequests: 3, peakBulkHttpRequests: 2,
+      peakBulkPayloads: 2, peakProtectedPayloads: 1, peakWaitingPayloads: 0, targetChanges: 3,
+    };
+    const timing = { calls: 1, waitMs: 0, serviceMs: 1.25 };
+    const stageTimings = { cpu: timing, disk: timing, readAndHash: timing, http: timing };
+    metrics.scheduling = scheduling;
+    validateReport(candidate);
+    delete metrics.scheduling;
+    metrics.stageTimings = stageTimings;
+    validateReport(candidate);
+    metrics.scheduling = scheduling;
+    expect(() => renderReport({ schemaVersion: 1, kind: "comparison", base, candidate })).not.toThrow();
+
+    for (const invalid of [
+      { scheduling: {} }, { scheduling: null }, { scheduling: { ...scheduling, path: "private" } },
+      { scheduling: { ...scheduling, peakCpuJobs: -1 } }, { scheduling: { ...scheduling, targetChanges: 0.5 } },
+      { stageTimings: { cpu: timing } }, { stageTimings: { ...stageTimings, extra: timing } },
+      { stageTimings: { ...stageTimings, disk: [] } },
+      { stageTimings: { ...stageTimings, cpu: { ...timing, waitMs: Infinity } } },
+      { stageTimings: { ...stageTimings, http: { ...timing, calls: null } } },
+      { stageTimings: { ...stageTimings, readAndHash: { ...timing, name: "private" } } },
+      { unknown: scheduling },
+    ]) {
+      const value = report();
+      Object.assign(value.scenarios[0].samples[0].metrics!, invalid);
+      expect(() => validateReport(value)).toThrow("Invalid sync benchmark report");
+    }
+  });
   it("retains failures without claiming a speedup from remaining samples", () => {
     const base = structuredClone(report()), candidate = structuredClone(base);
     candidate.options.iterations = base.options.iterations = 2;
@@ -111,5 +143,95 @@ describe("durable comparison results", () => {
   it("summarizes runs with a median and no invented run-level p95", () => {
     expect(median([30, 10, 20, 40])).toBe(25); expect(median([])).toBeNull();
     expect(successful(report())).toBe(true);
+  });
+});
+
+describe("offline reconcile results", () => {
+  function offline(id = "initial-notes-1k") {
+    const value = report();
+    value.options.isolation = "fresh-process/local-store";
+    const group = value.scenarios[0];
+    group.client = "node-wasm";
+    group.scenario = selectScenarios("reconcile", id)[0];
+    const sample = group.samples[0];
+    sample.policy = null;
+    const reopen = id === "reopen-unchanged-10k";
+    const files = id.endsWith("10k") ? 10000 : 1000;
+    const changed = reopen ? 0 : files;
+    sample.fixture = { fingerprint: "d".repeat(64), files, bytes: files * 4096, changedBytes: changed * 4096 };
+    sample.metrics = {
+      totalMs: 100, filesApplied: 0, filesScanned: files, filesQueuedForUpsert: changed, filesQueuedForDelete: 0,
+      listMs: 10, readCalls: changed, statCalls: files, readBytes: changed * 4096,
+      storeTransactions: reopen ? 0 : 2, storeRowsWritten: changed, storeWriteMs: reopen ? 0 : 5,
+      sampledRssIncreaseBytes: 1024 ** 2, maxEventLoopDelayMs: 6,
+      filesPerSec: files * 10, effectiveMiBPerSec: changed * 4096 * 10 / 1024 ** 2,
+    };
+    return value;
+  }
+  it("renders local phase and resource medians, excluding rehearsals and allowing older engines", () => {
+    const base = offline();
+    const group = base.scenarios[0];
+    base.options.warmup = 1;
+    const rehearsal = structuredClone(group.samples[0]);
+    rehearsal.rehearsal = true;
+    rehearsal.metrics!.listMs = 80;
+    group.samples.unshift(rehearsal);
+    const candidate = structuredClone(base);
+    Object.assign(candidate.scenarios[0].samples[1].metrics!, {
+      totalMs: 80, loadEntriesMs: 1, selectionMs: 2, hashingMs: 30, prepareChangesMs: 20, commitMs: 15,
+    });
+    const text = renderReport({ schemaVersion: 1, kind: "comparison", base, candidate });
+    expect(text).toContain("-20.0%");
+    expect(text).toContain("| initial-notes-1k | Base | 10.0 | — | — | — | — | — | — | 5.0 |");
+    expect(text).toContain("| initial-notes-1k | Candidate | 10.0 | 1.0 | 2.0 | 30.0 | 20.0 | 15.0 | 2.0 | 5.0 |");
+    expect(text).not.toContain("First note event");
+    expect(renderReport(offline("reopen-unchanged-10k"))).toContain("| Run | 100000.0 | 0.0 | 0.0 |");
+  });
+  it("checks tuning limits and reports overlapping scan latencies separately", () => {
+    const report = offline("initial-notes-10k");
+    const group = report.scenarios[0];
+    const [scenario] = selectScenarios("reconcile-tuning");
+    group.scenario = structuredClone(scenario);
+    const metrics = group.samples[0].metrics!;
+    metrics.readSumMs = 250;
+    expect(() => validateReport(report)).toThrow();
+    Object.assign(metrics, { preStatSumMs: 60, postStatSumMs: 40, digestSumMs: 200 });
+    expect(renderReport(report)).toContain(`| ${scenario.id} | Run | 60.0 | 250.0 | 200.0 | 40.0 |`);
+    group.scenario.widths!.hash++;
+    expect(() => validateReport(report)).toThrow();
+  });
+
+  it("takes the median of residuals computed from each sample", () => {
+    const value = offline();
+    const group = value.scenarios[0];
+    const sample = group.samples[0];
+    group.samples = [[100, 75], [120, 80], [200, 60]].map(([totalMs, hashingMs]) => ({
+      ...sample,
+      metrics: { ...sample.metrics!, totalMs, hashingMs, loadEntriesMs: 1, selectionMs: 2, prepareChangesMs: 3, commitMs: 10 },
+    }));
+    value.options.iterations = 3;
+    // Residuals are 0 (clamped), 14 and 114. Subtracting medians would give 19.
+    expect(renderReport(value)).toContain("| 75.0 | 3.0 | 10.0 | 14.0 | 5.0 |");
+    group.samples.length = 1;
+    value.options.iterations = 1;
+    expect(renderReport(value)).toContain("| 75.0 | 3.0 | 10.0 | 0.0 | 5.0 |");
+  });
+  it("rejects mixed server semantics, incomplete scans and invalid phase metrics", () => {
+    for (const mutate of [
+      (r: Report) => { r.runtime = "cloudflare"; },
+      (r: Report) => { r.options.isolation = "fresh-process/prepared-session"; },
+      (r: Report) => { r.scenarios[0].client = "rust-native"; },
+      (r: Report) => { r.scenarios[0].samples[0].metrics!.filesQueuedForUpsert = 0; },
+      (r: Report) => { r.scenarios[0].samples[0].metrics!.filesQueuedForDelete = 1; },
+      (r: Report) => { delete r.scenarios[0].samples[0].metrics!.listMs; },
+      (r: Report) => { r.scenarios[0].samples[0].metrics!.commitMs = Infinity; },
+    ]) {
+      const value = offline();
+      mutate(value);
+      expect(() => validateReport(value)).toThrow("Invalid");
+    }
+    const transfer = report();
+    transfer.scenarios[0].samples[0].policy = null;
+    expect(() => validateReport(transfer)).toThrow("Invalid");
   });
 });

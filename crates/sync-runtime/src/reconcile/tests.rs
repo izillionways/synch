@@ -1,15 +1,12 @@
 use super::*;
-use crate::{
-    Operation,
-    local_fixture::*,
-    store::{Op, read},
-};
+use crate::{Operation, local_fixture::*};
 use futures_util::FutureExt;
 use std::{
     cell::{Cell, RefCell},
     future::poll_fn,
     task::Poll,
 };
+use sync_vault_store::{Op, read};
 
 #[derive(Default)]
 struct Vault {
@@ -17,14 +14,19 @@ struct Vault {
     disabled: HashSet<String>,
     excluded_aliases: HashSet<String>,
     fail_lookup: bool,
+    truncated: Option<FileSource>,
+    deferred: HashSet<String>,
     files: Vec<(String, f64)>,
     config: Vec<(String, f64)>,
     entries: Vec<Entry>,
+    transfers: Option<transfers::Reads>,
     excluded: HashSet<String>,
     hidden: HashSet<String>,
     lookup: HashMap<String, String>,
     reads: RefCell<Vec<usize>>,
     listing: std::rc::Rc<crate::test_support::Gate>,
+    hash_limit: Cell<Option<usize>>,
+    hash_gates: Vec<crate::test_support::Gate>,
     defer_first: Cell<bool>,
     fail_second: bool,
     fail_commit: bool,
@@ -46,6 +48,13 @@ impl Scan for Vault {
     }
     fn stale(&self) -> &'static str {
         "stale"
+    }
+    fn file_count(&self, source: FileSource) -> Result<usize> {
+        let count = match source {
+            FileSource::Vault => self.files.len(),
+            FileSource::Config => self.config.len(),
+        };
+        Ok(count + usize::from(self.truncated == Some(source)))
     }
     async fn files(&self, source: FileSource, offset: usize, count: usize) -> Result<Vec<Listed>> {
         self.listing.wait().await;
@@ -86,9 +95,18 @@ impl Scan for Vault {
     }
     type Budget = ();
     fn budget(&self) {}
+    fn hash_concurrency(&self, requested: usize) -> usize {
+        self.hash_limit.get().unwrap_or(requested)
+    }
+    fn can_hash(&self, file: &Listed) -> bool {
+        !self.deferred.contains(&file.path)
+    }
     async fn hash(&self, _: &(), file: &Listed) -> Result<String> {
         let handle = file.handle;
         self.reads.borrow_mut().push(handle);
+        if let Some(gate) = self.hash_gates.get(handle) {
+            gate.wait().await;
+        }
         if handle == 0 && self.defer_first.get() {
             poll_fn(|cx| {
                 if self.finish.get() {
@@ -103,6 +121,9 @@ impl Scan for Vault {
         }
         if handle == 1 && self.fail_second {
             return Err("read failed");
+        }
+        if file.path == "v3-renamed.md" {
+            return Ok("aa".repeat(32));
         }
         let config_handles = self.files.len()..self.files.len() + self.config.len();
         Ok(if config_handles.contains(&handle) {
@@ -129,11 +150,15 @@ impl ScanRules<&'static str> for Vault {
     }
 }
 impl crate::local::events::Events for Vault {
-    async fn local_at(&self, path: &str) -> Result<Option<crate::mutation::Row>> {
+    async fn local_at(&self, path: &str) -> Result<Option<sync_vault_store::Row>> {
         panic!("unexpected local path lookup: {path}")
     }
-    async fn query<Q: read::Read>(&self, _query: Q) -> Result<Q::Output> {
-        unreachable!("scan uses fixture entries")
+    fn protect_legacy(&self) -> bool {
+        self.transfers.is_some()
+    }
+    async fn query<Q: read::Read>(&self, query: Q) -> Result<Q::Output> {
+        let transfers = self.transfers.as_ref().expect("unexpected transfer read");
+        Ok(sync_vault_store::query(transfers, query).await.unwrap())
     }
     async fn commit(&self, op: Op) -> Result<()> {
         match op {
@@ -159,6 +184,7 @@ fn entry(id: &str, path: &str, revision: u64) -> Entry {
         local: Some(row(id, path, None)),
         remote: Some(row(id, path, Some(revision))),
         dirty: None,
+        base_is_v3: false,
         delete_path: None,
     }
 }
@@ -192,6 +218,28 @@ fn run(v: &Vault) -> Summary {
 }
 
 mod paths;
+mod transfers;
+
+#[test]
+fn short_page_in_either_listing_aborts_before_reads_or_deletions() {
+    for source in [FileSource::Vault, FileSource::Config] {
+        let mut v = vault(&["new"], vec![entry("id", "missing", 1)]);
+        v.truncated = Some(source);
+        let result = attempt(
+            &v,
+            &v,
+            options(&v),
+            crate::coordinator::Coordinator::default().watch(),
+            || Ok(()),
+            || panic!("partial listing reached write phase"),
+        )
+        .now_or_never()
+        .unwrap();
+        assert!(matches!(result, Err("stale")));
+        assert!(v.reads.borrow().is_empty());
+        assert!(v.log.updates.borrow().is_empty());
+    }
+}
 
 #[test]
 fn later_sources_replace_handles_without_reordering_paths_across_pages() {
@@ -625,4 +673,206 @@ fn invalidation_drains_the_running_hash_without_reading_the_next_file() {
     assert_eq!(*v.reads.borrow(), [0]);
     assert_eq!(*v.log.calls.borrow(), ["drained"]);
     assert!(v.log.seals.borrow().is_empty());
+}
+
+#[test]
+fn legacy_selection_preserves_a_v3_local_only_entry_on_a_missing_path() {
+    let mut stored = entry("a", "a.md", 0);
+    stored.remote = None;
+    let local = stored.local.as_mut().unwrap();
+    local.blob_id = None;
+    local.v3 = Some(
+        serde_json::from_value(serde_json::json!({
+            "metadataKeyVersion":1,"contentKeyVersion":1,"length":5,
+            "contentRef":{"rootKind":"block","rootId":"00000000-0000-4000-8000-00000000000c"}
+        }))
+        .unwrap(),
+    );
+    let v = vault(&[], vec![stored]);
+    let result = attempt(
+        &v,
+        &v,
+        options(&v),
+        crate::coordinator::Coordinator::default().watch(),
+        || Ok(()),
+        || panic!("unexpected write"),
+    )
+    .now_or_never()
+    .unwrap();
+    assert!(result.is_err());
+    assert!(v.log.updates.borrow().is_empty());
+}
+
+fn installed_v3() -> Entry {
+    let mut installed = entry("a", "installed.md", 1);
+    installed.base_is_v3 = true;
+    for row in installed.local.iter_mut().chain(&mut installed.remote) {
+        row.blob_id = None;
+        row.v3 = Some(
+            serde_json::from_value(serde_json::json!({
+                "metadataKeyVersion":1,"contentKeyVersion":1,"length":5,
+                "contentRef":{"rootKind":"block","rootId":"00000000-0000-4000-8000-00000000000c"}
+            }))
+            .unwrap(),
+        );
+    }
+    installed
+}
+
+#[test]
+fn missing_or_renamed_v3_files_preserve_identity_and_allow_other_edits() {
+    for renamed in [false, true] {
+        let mut installed = installed_v3();
+        installed.entry_id = "00000000-0000-4000-8000-00000000000a".into();
+        for row in installed.local.iter_mut().chain(&mut installed.remote) {
+            row.entry_id = installed.entry_id.clone();
+            row.hash = Some("aa".repeat(32));
+        }
+        let mut files = vec!["new.md"];
+        if renamed {
+            files.push("v3-renamed.md");
+        }
+        let v = vault(&files, vec![installed]);
+        let summary = run(&v);
+        assert_eq!(summary.queued_deletes.len(), usize::from(!renamed));
+        assert_eq!(summary.files_queued_for_upsert, 1 + usize::from(renamed));
+        let updates = v.log.updates.borrow();
+        assert_eq!(updates.len(), 2);
+        assert!(updates.iter().any(|u| u["local"]["path"] == "new.md"));
+        assert!(updates.iter().any(|u| u["local"]["entryId"]
+            == "00000000-0000-4000-8000-00000000000a"
+            && u["local"]["deleted"] == !renamed));
+    }
+}
+
+#[test]
+fn unsupported_installed_key_preserves_edits_and_missing_files_during_scan() {
+    for missing in [false, true] {
+        let mut installed = installed_v3();
+        for row in installed.local.iter_mut().chain(&mut installed.remote) {
+            row.v3.as_mut().unwrap().content_key_version = std::num::NonZeroU32::new(2);
+        }
+        let mut files = vec!["new.md"];
+        if !missing {
+            files.push("installed.md");
+        }
+        let v = vault(&files, vec![installed]);
+        let summary = run(&v);
+        assert!(summary.queued_deletes.is_empty());
+        assert_eq!(summary.files_queued_for_upsert, 1);
+        assert_eq!(*v.reads.borrow(), [0]);
+        assert_eq!(v.log.updates.borrow()[0]["local"]["path"], "new.md");
+    }
+}
+
+#[test]
+fn installed_and_interrupted_v3_rows_do_not_block_unrelated_scan_work() {
+    let installed = installed_v3();
+    let mut interrupted = installed.clone();
+    interrupted.entry_id = "b".into();
+    interrupted.local = None;
+    interrupted.base_is_v3 = false;
+    let remote = interrupted.remote.as_mut().unwrap();
+    remote.entry_id = "b".into();
+    remote.path = Some("pending.md".into());
+    let v = vault(
+        &["installed.md", "pending.md", "new.md"],
+        vec![installed, interrupted],
+    );
+    let summary = run(&v);
+    assert_eq!(summary.files_queued_for_upsert, 1);
+    assert!(summary.queued_deletes.is_empty());
+    assert_eq!(*v.reads.borrow(), [2]);
+    assert_eq!(v.log.updates.borrow()[0]["local"]["path"], "new.md");
+}
+
+#[test]
+fn over_budget_files_remain_present_and_do_not_block_other_changes() {
+    let mut tracked = entry("large", "large.bin", 2);
+    tracked.local.as_mut().unwrap().hash = Some("old".into());
+    let mut missing = entry("other", "original.bin", 3);
+    let old = missing.local.as_mut().unwrap();
+    old.hash = Some("different".into());
+    // A rename may include an edit that changes the file length.
+    old.local_size = Some(4.);
+    let mut v = vault(
+        &["large.bin", "renamed.bin", "note.md"],
+        vec![tracked, missing],
+    );
+    v.deferred
+        .extend(["large.bin".into(), "renamed.bin".into()]);
+    let result = run(&v);
+    assert_eq!(result.files_scanned, 3);
+    assert_eq!(result.files_queued_for_upsert, 1);
+    assert!(result.queued_deletes.is_empty());
+    assert_eq!(*v.reads.borrow(), [2]);
+    assert_eq!(v.log.updates.borrow()[0]["local"]["path"], "note.md");
+}
+
+#[test]
+fn typed_scan_matches_the_host_projection() {
+    use crate::test_support::Memory;
+    use serde_json::json;
+    use sync_vault_store::{
+        fixture::{apply, ask, block_on, local, mutation, remote},
+        query,
+    };
+    let store = Memory::default();
+    apply(&store, json!({"applyRemote":remote("a","old.md",1)})).unwrap();
+    apply(
+        &store,
+        json!({"reconcile":[{"entryId":"a","local":local("a","new.md"),"dirty":mutation("a")}]}),
+    )
+    .unwrap();
+    let mut blocked = mutation("b");
+    blocked["status"] = json!("blocked");
+    blocked["blockedReason"] = json!("incompatible_path");
+    apply(&store, json!({"markDirty":{"mutation":blocked}})).unwrap();
+    // The scanner consumes a narrower projection than the stored snapshot.
+    let expected: Vec<Entry> =
+        serde_json::from_value(ask(&store, json!("reconcileStates"))).unwrap();
+    let entries: Vec<_> = block_on(query(&store, read::ReconcileStates))
+        .unwrap()
+        .into_iter()
+        .map(Entry::from)
+        .collect();
+    assert_eq!(json!(entries), json!(expected));
+}
+
+#[test]
+fn hash_refills_follow_live_targets_and_keep_the_host_cap() {
+    let mut v = vault(&["a", "b", "c", "d", "e", "f", "g", "h"], vec![]);
+    v.hash_gates.resize_with(v.files.len(), Default::default);
+    for gate in &v.hash_gates {
+        gate.close();
+    }
+    let mut scan = Box::pin(attempt(
+        &v,
+        &v,
+        Options {
+            concurrency: 3,
+            ..options(&v)
+        },
+        crate::coordinator::Coordinator::default().watch(),
+        || Ok(()),
+        || {},
+    ));
+    let mut pending = |started| {
+        assert!(scan.as_mut().now_or_never().is_none());
+        assert_eq!(v.reads.borrow().len(), started);
+    };
+    pending(3);
+    v.hash_limit.set(Some(1));
+    v.hash_gates[0].open();
+    pending(3);
+    v.hash_gates[1].open();
+    v.hash_gates[2].open();
+    pending(4);
+    v.hash_limit.set(Some(10));
+    v.hash_gates[3].open();
+    pending(7);
+    for gate in &v.hash_gates[4..] {
+        gate.open();
+    }
+    assert_eq!(scan.now_or_never().unwrap().unwrap().files_scanned, 8);
 }

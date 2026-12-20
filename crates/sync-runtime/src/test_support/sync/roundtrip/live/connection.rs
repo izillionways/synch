@@ -60,6 +60,7 @@ impl Host for Device {
             return Err("offline".into());
         }
         let socket = replica::Server::at_cursor(self.remote.cursor.get());
+        socket.v3.set(self.live.blocks.borrow().is_some());
         self.live.last_socket.replace(Some(socket.clone()));
         Ok(socket)
     }
@@ -87,28 +88,10 @@ impl Host for Device {
         Ok(())
     }
     fn notify_blocked(&self) -> Result<()> {
-        self.live.events.borrow_mut().push("unblocked".into());
         self.live.notify_blocked()
     }
-    async fn unblock(&self, _: &Socket, changes: &push::blocked::Changes) -> Result<()> {
-        self.live.initializing.wait().await;
-        if self.live.fail_unblock.take() {
-            return Err("unblock failed".into());
-        }
-        push::blocked::unblock::<_, _, String>(
-            &self.engine.coordinator().unwrap(),
-            self.disk(),
-            self.disk().tables(),
-            self.live.limit.get().unwrap_or(1_000_000),
-            changes,
-        )
-        .await?;
-        if changes.changed() {
-            self.live.unblock.wait().await;
-        }
-        Ok(())
-    }
     async fn newly_included(&self) -> Result<bool> {
+        self.live.initializing.wait().await;
         self.engine
             .core
             .newly_included(&self, async || {

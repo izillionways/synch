@@ -6,8 +6,7 @@ import type {
 	MaintenanceRunner,
 	MaintenanceScheduler,
 } from "../engine";
-import type { SocketGateway } from "../modules/sync";
-import type { SocketSession } from "../engine";
+import type { CoordinatorSocketHandshake, SocketGateway } from "../modules/sync";
 import {
 	createVaultEngine,
 	SyncCoordinatorApplicationError,
@@ -30,15 +29,10 @@ import { createSyncTokenFeature } from "./sync-access";
 export type CoordinatorApplicationDependencies = {
 	db: AppDb;
 	storage: CoordinatorStorageLifecycle;
-	storageHandle: CoordinatorStorageHandle;
+	storageHandle: CoordinatorStorageHandle & { databaseBytes(): number };
 	blobStorage: BlobObjectRepository;
-	socketGateway: SocketGateway & {
-		openSocket(
-			request: Request,
-			session: SocketSession,
-			onOpen: () => Promise<void>,
-		): Promise<Response>;
-	};
+	socketGateway: SocketGateway;
+	socketHandshake: CoordinatorSocketHandshake | null;
 	socketCounter: CoordinatorSocketCounter;
 	maintenanceScheduler: MaintenanceScheduler & MaintenanceRunner;
 };
@@ -48,6 +42,7 @@ export type CoordinatorApplicationConfig = {
 	configuredLimits?: SubscriptionPlanPolicy["limits"];
 	syncTokenSecret: string;
 	syncTokenTtlSeconds?: number;
+	databaseLimitBytes: number;
 	blobGracePeriodMs?: number;
 	cursorActiveTtlMs?: number;
 };
@@ -65,6 +60,10 @@ export function createCoordinatorApplication(
 	const engine = createVaultEngine({
 		storage: deps.storage,
 		storageHandle: deps.storageHandle,
+		databaseCapacity: {
+			limitBytes: config.databaseLimitBytes,
+			usedBytes: () => deps.storageHandle.databaseBytes(),
+		},
 		blobStorage: deps.blobStorage,
 		socketGateway: deps.socketGateway,
 		socketCounter: deps.socketCounter,
@@ -118,11 +117,12 @@ export function createCoordinatorApplication(
 		prepareStoredVault: engine.prepareStoredVault,
 		authorizeSyncAccess: engine.access.authorizeSyncAccess,
 		app: createCoordinatorApp({
+			transfers: engine,
 			services,
-			socketHandshake: deps.socketGateway,
+			socketHandshake: deps.socketHandshake,
 			authorize: engine.access.authorize,
 			refreshSharing: engine.access.refreshSharing,
-			canApplyPolicy,
+			canApplyFullPolicy: canApplyPolicy,
 		}),
 		services,
 		socketMessageHandler,

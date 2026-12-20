@@ -1,5 +1,6 @@
 //! Recover downloaded content from staged bytes or the verified base cache.
 use super::*;
+use crate::blob::{StoredBytes, WholeV2Sizes};
 
 struct DownloadJournal<B> {
     intent: RefCell<DownloadIntent>,
@@ -59,22 +60,28 @@ impl<H: Host> DownloadReplay<'_, H> {
     ) -> Result<H::Bytes, H::Error> {
         let files = &self.files;
         if let Some(ciphertext) = ciphertext {
-            files.reservation.retain(ciphertext.len() as f64 * 4.0)?;
-            return read_staged(files.host, &ciphertext, &blob.blob_id, &blob.hash).await;
+            let stored = StoredBytes(ciphertext.len() as u64);
+            files
+                .reservation
+                .retain(WholeV2Sizes::journal_read_working_bytes(stored).0)?;
+            return read_staged(files, ciphertext, &blob.blob_id, &blob.hash).await;
         }
-        let Some((_, cached)) = files.host.cached(&blob.blob_id).await? else {
-            return Err(H::invalid(
-                "Cannot recover download: cached content is missing.",
-            ));
-        };
-        files.reservation.retain(
-            blob::WholeV2Sizes::download_working_bytes(blob::StoredBytes(cached.len() as u64)).0,
-        )?;
-        verified(
-            files.host,
-            &cached,
+        read_verified(
+            files,
             &blob.blob_id,
             &blob.hash,
+            async |id| {
+                let Some((_, cached)) = files.host.cached(id).await? else {
+                    return Err(H::invalid(
+                        "Cannot recover download: cached content is missing.",
+                    ));
+                };
+                let stored = StoredBytes(cached.len() as u64);
+                files
+                    .reservation
+                    .retain(WholeV2Sizes::download_working_bytes(stored).0)?;
+                Ok(cached)
+            },
             "Cannot recover download: content hash mismatch.",
         )
         .await
@@ -83,6 +90,9 @@ impl<H: Host> DownloadReplay<'_, H> {
 
 impl<H: Host> DownloadIo for DownloadReplay<'_, H> {
     async fn disk(&self, path: &str) -> Result<Option<String>, H::Error> {
+        if self.journal.intent.borrow().captured_hash.is_some() {
+            return self.files.read_hash(path).await;
+        }
         let disk = self.files.read_file(path).await?;
         let hash = disk.as_ref().map(|(hash, _)| hash.clone());
         *self.disk.borrow_mut() = disk;
@@ -101,6 +111,12 @@ impl<H: Host> DownloadIo for DownloadReplay<'_, H> {
     }
     async fn inspect(&self, path: &str, restore: bool, check: bool) -> Result<Repair, H::Error> {
         let intent = self.journal.intent.borrow().clone();
+        if intent.captured_hash.is_some() {
+            // Host recovery has already settled the physical move. Only an
+            // exact match may finish the database commit. Even a prefix of
+            // the remote bytes can be an independent user save.
+            return Ok(Repair::IndependentEdit);
+        }
 
         let desired = if restore {
             intent.source.is_some()
@@ -122,9 +138,9 @@ impl<H: Host> DownloadIo for DownloadReplay<'_, H> {
         *self.journal.replacement.borrow_mut() = Some(replacement.clone());
         let disk = self.disk.borrow().clone();
         if check {
-            let partial = disk
-                .as_ref()
-                .is_some_and(|(_, disk)| interrupted(disk, &previous, &received));
+            let partial = disk.as_ref().is_some_and(|(_, disk)| {
+                sync_vault_io::matches_partial_write(disk, &previous, &received)
+            });
             if !partial {
                 return Ok(Repair::IndependentEdit);
             }
@@ -132,11 +148,11 @@ impl<H: Host> DownloadIo for DownloadReplay<'_, H> {
         // Decode text only after the partial-write check has ruled out an independent edit.
         let compare = match &disk {
             Some((_, disk)) if desired => {
-                crate::vault::can_replace_text(self.files.host, path, disk, &replacement)?
+                sync_vault_io::can_replace_text(self.files.host, path, disk, &replacement)?
             }
             _ => false,
         };
-        Ok(if rules::auto_merge(path) && compare {
+        Ok(if rules::supports_text_replacement(path) && compare {
             Repair::CompareText
         } else if desired {
             Repair::Create

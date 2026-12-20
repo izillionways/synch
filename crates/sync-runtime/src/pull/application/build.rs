@@ -162,6 +162,8 @@ impl Plan {
         }
         let path = self.path().expect("download destination").to_owned();
         let entry_id = self.item.id().to_owned();
+        let capture =
+            self.resolution.capture && disk.hashes.get(path.as_str()).is_some_and(Option::is_some);
         Some(match self.resolution.merge {
             Some(Merge::KeepSource) => return None,
             Some(Merge::AlreadyPresent) => Write::Verify { entry_id, path },
@@ -170,10 +172,11 @@ impl Plan {
                 path,
                 local: true,
             },
-            Some(Merge::RemoteText) | None if journal => Write::Journal {
+            Some(Merge::RemoteText) | None if journal || capture => Write::Journal {
                 expected: disk.hash(&path),
                 pending: self.resolution.pending.clone(),
-                text: crate::rules::auto_merge(&path),
+                text: crate::rules::supports_text_replacement(&path),
+                capture,
                 path,
                 entry_id,
             },
@@ -246,15 +249,16 @@ impl Plan {
 
 impl Entry {
     fn remote(&self, path: Option<String>) -> Remote {
-        let s = &self.state;
+        let snapshot = self.snapshot();
         Remote {
-            entry_id: self.id().into(),
+            v3: snapshot.content.v3.cloned().map(Box::new),
+            entry_id: snapshot.entry_id.into(),
             path,
-            revision: s.revision,
-            blob_id: if s.deleted { None } else { s.blob_id.clone() },
-            hash: self.metadata.hash.clone(),
-            deleted: s.deleted,
-            updated_at: s.updated_at,
+            revision: snapshot.revision,
+            blob_id: snapshot.content.blob_id.map(str::to_owned),
+            hash: snapshot.content.hash.map(str::to_owned),
+            deleted: snapshot.deleted,
+            updated_at: self.state.updated_at,
         }
     }
 }

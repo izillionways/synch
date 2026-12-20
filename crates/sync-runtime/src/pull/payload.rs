@@ -9,17 +9,10 @@ use crate::blob::WorkingBytes;
 use crate::{
     crypto,
     recovery::host::{self as recovery, MergeIntent},
-    vault::merge_working_bytes,
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
-use sync_content::memory::Reservation;
 use sync_platform::Crypto;
-
-/// Diagnostics stages, matching the host's transfer log.
-mod stage {
-    pub const DECRYPT: &str = "decrypt";
-    pub const VERIFY: &str = "verify";
-}
+use sync_vault_io::merge_working_bytes;
 
 /// A cached encrypted blob.
 pub struct Cached<'a, B> {
@@ -30,7 +23,7 @@ pub struct Cached<'a, B> {
 }
 
 #[allow(async_fn_in_trait)]
-pub trait Host: crate::vault::VaultContent + sync_content::ports::Stages<Self::Error> {
+pub trait Host: sync_vault_io::VaultContent + sync_content::ports::Stages<Self::Error> {
     type Crypto: Crypto<Error = Self::Error, Bytes = Self::Bytes>;
 
     fn invalid(message: &str) -> Self::Error;
@@ -39,6 +32,16 @@ pub trait Host: crate::vault::VaultContent + sync_content::ports::Stages<Self::E
     fn cipher(&self) -> &crypto::Cipher<Self::Crypto>;
 
     async fn reserve(&self, bytes: f64) -> Result<Self::Reservation, Self::Error>;
+    // Merges can also need a cached base with no size catalog.
+    fn bulk_window(&self) -> Option<u64> {
+        None
+    }
+    fn uses_snapshot(&self) -> bool {
+        false
+    }
+    async fn reserve_snapshot(&self, bytes: f64) -> Result<Self::Reservation, Self::Error> {
+        self.reserve(bytes).await
+    }
 
     fn transfer(&self, path: &str, size: Option<f64>) -> Result<Self::Transfer, Self::Error>;
     fn observe(&self, transfer: &Self::Transfer, plaintext_bytes: f64);
@@ -46,6 +49,7 @@ pub trait Host: crate::vault::VaultContent + sync_content::ports::Stages<Self::E
     async fn download(
         &self,
         blob_id: &str,
+        hold: crate::memory::Hold,
         transfer: &Self::Transfer,
     ) -> Result<Self::Bytes, Self::Error>;
 
@@ -108,9 +112,10 @@ pub(crate) struct Loaded<H: Host> {
 }
 
 pub struct Payload<H: Host> {
-    pub(super) reservation: H::Reservation,
     blobs: RefCell<HashMap<String, Rc<Loaded<H>>>>,
     copies: RefCell<HashMap<String, H::Bytes>>,
+    pub(super) reservation: H::Reservation,
+    pub(super) verification_limit: Option<u32>,
 }
 
 impl<H: Host> Payload<H> {
@@ -147,19 +152,30 @@ impl<H: Host> Payloads<H> {
 
     pub async fn reserve(&self, slot: usize, bytes: WorkingBytes) -> Result<(), H::Error> {
         let reservation = self.host.reserve(bytes.0).await?;
+        self.open_slot(slot, reservation, None);
+        Ok(())
+    }
+
+    pub(super) fn open_slot(
+        &self,
+        slot: usize,
+        reservation: H::Reservation,
+        verification_limit: Option<u32>,
+    ) {
         let payload = Payload {
             reservation,
+            verification_limit,
             blobs: RefCell::default(),
             copies: RefCell::default(),
         };
         self.slots.borrow_mut().insert(slot, Rc::new(payload));
-        Ok(())
     }
 
     pub fn release(&self, slot: usize) {
-        if let Some(payload) = self.slots.borrow_mut().remove(&slot) {
-            payload.reservation.release();
-        }
+        // A suspended consumer can still own this payload. Its buffers
+        // precede the reservation in drop order.
+        let payload = self.slots.borrow_mut().remove(&slot);
+        drop(payload);
     }
 
     /// Downloads and the local files that conflict copies or merges may read.

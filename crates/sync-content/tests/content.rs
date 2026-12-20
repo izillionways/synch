@@ -7,8 +7,11 @@ use std::cell::{Cell, RefCell};
 use sync_content::ports;
 use sync_content::ports::{Hash as _, Read as _};
 use sync_content::{
-    Context, Metadata, Operation,
-    blob::{Fetch, LogicalBytes, StoredBytes, WholeV2Sizes, decrypt, download},
+    ContentRef, Context, Metadata, Operation,
+    blob::{
+        ContentReader, Fetch, LogicalBytes, ReadRequest, StoredBytes, WholeV2Sizes, decrypt,
+        download,
+    },
     crypto::Cipher,
     upload::{self, Mode, Prepared},
 };
@@ -149,6 +152,84 @@ fn authentication_precedes_hashing_even_when_the_caller_keeps_ciphertext() {
     assert_eq!(source.hashed.get(), 0);
 }
 
+#[test]
+fn tracked_reads_select_the_authenticated_id_and_return_the_same_envelope() {
+    let remote = remote(ID, b"note");
+    let stages = Source::new(b"");
+    let envelope = remote.blob.clone();
+    let ptr = envelope.as_ptr();
+    let expected = digest(b"note");
+    let reader = ContentReader {
+        hold: Default::default(),
+        host: &remote,
+        cipher: Remote::cipher,
+        invalid: Remote::invalid,
+    };
+    let verified = run(reader.read_with_stages(
+        ReadRequest {
+            reference: ContentRef::WholeV2(ID),
+            expected_hash: Some(&expected),
+            retain_ciphertext: std::convert::identity,
+        },
+        async move |id| {
+            assert_eq!(id, ID);
+            Ok(envelope)
+        },
+        || panic!("correct file"),
+        &stages,
+        &(),
+    ))
+    .unwrap();
+    assert_eq!(verified.content.bytes(), b"note");
+    assert_eq!(verified.ciphertext.as_ptr(), ptr);
+    assert_eq!(verified.hash, expected);
+    stages.assert_stages(&[("decrypt", true), ("verify", true)]);
+}
+
+#[test]
+fn failed_and_denied_reads_stop_at_their_stage_without_exposing_plaintext() {
+    for failure in ["load", "decrypt", "wrong id", "verify", "mismatch"] {
+        let remote = remote(ID, b"note");
+        let mut stages = Source::new(b"");
+        stages.fail = Some(failure);
+        let reader = ContentReader {
+            hold: Default::default(),
+            host: &remote,
+            cipher: Remote::cipher,
+            invalid: Remote::invalid,
+        };
+        let id = if failure == "wrong id" { "another" } else { ID };
+        let request = ReadRequest {
+            reference: ContentRef::WholeV2(id),
+            expected_hash: Some("other digest"),
+            retain_ciphertext: drop,
+        };
+        let error = run(reader.read_with_stages(
+            request,
+            async |id| {
+                stages.check("load")?;
+                remote.download(id).await
+            },
+            || "mismatch".into(),
+            &stages,
+            &(),
+        ))
+        .err()
+        .unwrap();
+        if failure != "wrong id" {
+            assert_eq!(error, failure);
+        }
+        assert_eq!(remote.hashed.get(), usize::from(failure == "mismatch"));
+        match failure {
+            "load" | "decrypt" => stages.assert_stages(&[]),
+            "wrong id" => stages.assert_stages(&[("decrypt", false)]),
+            "verify" => stages.assert_stages(&[("decrypt", true)]),
+            "mismatch" => stages.assert_stages(&[("decrypt", true), ("verify", false)]),
+            _ => unreachable!(),
+        }
+    }
+}
+
 const PATH: &str = "폴더/bin.dat";
 const ID: &str = "object-1";
 
@@ -178,13 +259,12 @@ impl<'a> Source<'a> {
         }
         Ok(())
     }
-    fn prepare(&self, hash: &str, limit: u64, mode: Mode<'_>) -> Result<Prepared<Vec<u8>>, String> {
+    fn prepare(&self, hash: &str, mode: Mode<'_>) -> Result<Prepared<Vec<u8>>, String> {
         let request = upload::Request {
             source: upload::ContentSource {
                 read: async || self.read(PATH).await.map(upload::SourceData::Bytes),
                 expected_hash: hash,
             },
-            limit,
             mode,
         };
         run(upload::prepare(self, request, self, &()))
@@ -199,12 +279,15 @@ impl<'a> Source<'a> {
     }
 }
 
-impl sync_content::memory::Reservation for Source<'_> {
+impl sync_resources::memory::Reservation for Source<'_> {
     type Error = String;
     fn retain(&self, bytes: f64) -> Result<(), String> {
         self.check("memory")?;
         self.charged.set(self.charged.get() + bytes);
         Ok(())
+    }
+    fn pin(&self) -> Result<sync_resources::memory::Hold, Self::Error> {
+        Ok(Default::default())
     }
     fn release(&self) {
         panic!("the caller owns the reservation")
@@ -228,6 +311,9 @@ impl ports::Hash for Source<'_> {
 impl ports::Stages<String> for Source<'_> {
     type Transfer = ();
     async fn begin(&self, _: &(), stage: &str) -> Result<(), String> {
+        if matches!(stage, "decrypt" | "verify") {
+            self.check(stage)?;
+        }
         if stage == "read" {
             self.check("read admission")?;
         }
@@ -259,7 +345,7 @@ impl upload::Host for Source<'_> {
 }
 
 #[test]
-fn empty_and_binary_files_round_trip_between_independent_hosts_at_the_exact_limit() {
+fn empty_and_binary_files_round_trip_between_independent_hosts() {
     for body in [b"".as_slice(), &[0, 255, 1, 128], "동기화\n".as_bytes()] {
         let source = Source::new(body);
         let hash = digest(body);
@@ -270,8 +356,8 @@ fn empty_and_binary_files_round_trip_between_independent_hosts_at_the_exact_limi
             hash: Some(hash.clone()),
         };
         let envelope = run(source.cipher.encrypt_metadata(&meta, &context)).unwrap();
-        let Prepared::Sealed(blob) = source
-            .prepare(&hash, expected.stored().0, Mode::Encrypt { blob_id: ID })
+        let Prepared::Encrypted(blob) = source
+            .prepare(&hash, Mode::Encrypt { blob_id: ID })
             .unwrap()
         else {
             panic!("a matching file must produce ciphertext")
@@ -302,14 +388,14 @@ fn empty_and_binary_files_round_trip_between_independent_hosts_at_the_exact_limi
 }
 
 #[test]
-fn both_modes_report_edits_before_size_and_never_encrypt_an_oversized_file() {
+fn both_modes_report_edits_without_encrypting_changed_bytes() {
     let body = b"changed";
     let hash = digest(body);
     let actual = WholeV2Sizes::for_upload(LogicalBytes(body.len() as f64));
     for mode in [Mode::VerifyOnly, Mode::Encrypt { blob_id: ID }] {
         let source = Source::new(body);
         assert_eq!(
-            source.prepare("old", 1, mode),
+            source.prepare("old", mode),
             Ok(Prepared::Changed {
                 hash: hash.clone(),
                 sizes: actual.clone()
@@ -317,28 +403,16 @@ fn both_modes_report_edits_before_size_and_never_encrypt_an_oversized_file() {
         );
         source.assert_stages(&[("read", true), ("verify", false)]);
     }
-    for mode in [Mode::VerifyOnly, Mode::Encrypt { blob_id: ID }] {
-        let source = Source::new(body);
-        assert_eq!(
-            source.prepare(&hash, actual.stored().0 - 1, mode),
-            Ok(Prepared::TooLarge {
-                stored_bytes: actual.stored()
-            })
-        );
-        source.assert_stages(&[("read", true), ("verify", true)]);
-    }
 }
 
 #[test]
 fn reuse_still_reads_and_hashes_the_source_without_sealing_it() {
     let source = Source::new(b"existing");
     assert_eq!(
-        source.prepare(&digest(source.body), 0, Mode::VerifyOnly),
+        source.prepare(&digest(source.body), Mode::VerifyOnly),
         Ok(Prepared::Verified)
     );
     source.assert_stages(&[("read", true), ("verify", true)]);
-    assert!(upload::fits(0, None));
-    assert!(!upload::fits(100, None));
 }
 
 #[test]
@@ -346,7 +420,7 @@ fn streamed_verification_has_the_same_change_and_size_checks_without_a_whole_buf
     let mut host = Source::new(b"unused");
     host.fail = Some("hash");
     let hash = digest(b"abc");
-    let verify = |expected: &str, len, limit, mode| {
+    let verify = |expected: &str, len, mode| {
         let request = upload::Request {
             source: upload::ContentSource {
                 read: async || {
@@ -357,41 +431,23 @@ fn streamed_verification_has_the_same_change_and_size_checks_without_a_whole_buf
                 },
                 expected_hash: expected,
             },
-            limit,
             mode,
         };
         run(upload::prepare(&host, request, &host, &()))
     };
     let sizes = WholeV2Sizes::for_upload(LogicalBytes(3.));
-    assert_eq!(
-        verify(&hash, 3, sizes.stored().0, Mode::VerifyOnly),
-        Ok(Prepared::Verified)
-    );
+    assert_eq!(verify(&hash, 3, Mode::VerifyOnly), Ok(Prepared::Verified));
     assert_eq!(host.observed.get(), Some(3.));
     assert_eq!(host.charged.get(), 0.);
     assert_eq!(
-        verify(&hash, 3, 1, Mode::VerifyOnly),
-        Ok(Prepared::TooLarge {
-            stored_bytes: sizes.stored()
-        })
-    );
-    assert_eq!(
-        verify("old", 3, 1, Mode::VerifyOnly),
+        verify("old", 3, Mode::VerifyOnly),
         Ok(Prepared::Changed {
             hash: hash.clone(),
             sizes
         })
     );
-    assert!(
-        verify(
-            &hash,
-            sync_platform::MAX_SAFE_INTEGER + 1,
-            0,
-            Mode::VerifyOnly
-        )
-        .is_err()
-    );
-    assert!(verify(&hash, 3, 0, Mode::Encrypt { blob_id: ID }).is_err());
+    assert!(verify(&hash, sync_platform::MAX_SAFE_INTEGER + 1, Mode::VerifyOnly).is_err());
+    assert!(verify(&hash, 3, Mode::Encrypt { blob_id: ID }).is_err());
 }
 
 #[test]
@@ -409,7 +465,7 @@ fn host_failures_stop_the_pipeline_and_close_only_admitted_stages() {
         let mut source = Source::new(b"data");
         source.fail = Some(step);
         assert_eq!(
-            source.prepare(&digest(source.body), 0, Mode::Encrypt { blob_id: ID }),
+            source.prepare(&digest(source.body), Mode::Encrypt { blob_id: ID }),
             Err(step.into())
         );
         source.assert_stages(stages);
@@ -418,7 +474,8 @@ fn host_failures_stop_the_pipeline_and_close_only_admitted_stages() {
 
 #[test]
 fn upload_charges_the_callers_grant_until_explicit_release() {
-    use sync_content::memory::{ByteBudget, Reservation};
+    use sync_content::memory::ByteBudget;
+    use sync_resources::memory::Reservation;
 
     let source = Source::new(b"growing");
     let hash = digest(source.body);
@@ -427,7 +484,6 @@ fn upload_charges_the_callers_grant_until_explicit_release() {
             read: async || source.read(PATH).await.map(upload::SourceData::Bytes),
             expected_hash: &hash,
         },
-        limit: 0,
         mode: Mode::Encrypt { blob_id: ID },
     };
     let limit = WholeV2Sizes::for_upload(LogicalBytes(source.body.len() as f64))
@@ -437,7 +493,7 @@ fn upload_charges_the_callers_grant_until_explicit_release() {
     let grant = run(budget.request(1.)).unwrap();
     let peer = grant.clone();
     let prepared = run(upload::prepare(&source, request(), &grant, &())).unwrap();
-    assert!(matches!(prepared, Prepared::Sealed(_)));
+    assert!(matches!(prepared, Prepared::Encrypted(_)));
     let mut next = std::pin::pin!(budget.request(1.));
     assert!(next.as_mut().now_or_never().is_none());
     drop(prepared);
@@ -466,7 +522,6 @@ fn denied_read_does_not_invoke_the_source() {
             },
             expected_hash: "unused",
         },
-        limit: 0,
         mode: Mode::VerifyOnly,
     };
     assert_eq!(
@@ -490,7 +545,6 @@ fn upload_reads_only_the_selected_source_and_rechecks_it_before_reuse() {
                 read: async || reader.read(PATH).await.map(upload::SourceData::Bytes),
                 expected_hash: &hash,
             },
-            limit: 0,
             mode: Mode::VerifyOnly,
         };
         run(upload::prepare(&host, request, &host, &()))
@@ -513,4 +567,87 @@ fn upload_reads_only_the_selected_source_and_rechecks_it_before_reuse() {
         ("verify", false),
         ("read", false),
     ]);
+}
+
+#[test]
+fn whole_reader_rejects_v3_before_loading_bytes() {
+    let source = remote(ID, b"note");
+    for reference in [ContentRef::Block(ID), ContentRef::Manifest(ID)] {
+        let reader = ContentReader {
+            hold: Default::default(),
+            host: &source,
+            cipher: Remote::cipher,
+            invalid: Remote::invalid,
+        };
+        let request = ReadRequest {
+            reference,
+            expected_hash: None,
+            retain_ciphertext: |_| (),
+        };
+        assert!(
+            run(reader.read(
+                request,
+                async |_| panic!("unexpected I/O"),
+                || panic!("unexpected hash")
+            ))
+            .is_err()
+        );
+    }
+    assert_eq!(source.hashed.get(), 0);
+}
+
+#[test]
+fn cancelled_v2_verification_keeps_the_plaintext_worker_charged() {
+    use sync_resources::memory::{ByteBudget, Hold, Reservation};
+
+    struct Worker {
+        cipher: Cipher<MappedCrypto>,
+        pending: RefCell<Option<(Vec<u8>, Hold)>>,
+    }
+    impl ports::Hash for Worker {
+        type Error = String;
+        type Bytes = Vec<u8>;
+        async fn hash(&self, bytes: Vec<u8>) -> Result<(String, Vec<u8>), String> {
+            self.hash_held(bytes, Hold::default()).await
+        }
+        async fn hash_held(&self, bytes: Vec<u8>, hold: Hold) -> Result<(String, Vec<u8>), String> {
+            self.pending.replace(Some((bytes, hold)));
+            std::future::pending().await
+        }
+    }
+
+    let Remote { cipher, blob, .. } = remote(ID, b"note");
+    let worker = Worker {
+        cipher,
+        pending: RefCell::default(),
+    };
+    let size = WholeV2Sizes::download_working_bytes(StoredBytes(blob.len() as u64)).0;
+    let budget = ByteBudget::<Vec<u8>, String>::new(Some(size), str::to_owned).unwrap();
+    let grant = run(budget.request(size)).unwrap();
+    grant.retain(size).unwrap();
+    let reader = ContentReader {
+        host: &worker,
+        hold: grant.pin().unwrap(),
+        cipher: |w| &w.cipher,
+        invalid: str::to_owned,
+    };
+    let digest = digest(b"note");
+    let read = reader.read(
+        ReadRequest {
+            reference: ContentRef::WholeV2(ID),
+            expected_hash: Some(&digest),
+            retain_ciphertext: drop,
+        },
+        async move |_| Ok(blob),
+        || panic!("worker should still be running"),
+    );
+    assert!(read.now_or_never().is_none());
+    grant.release();
+    let next = budget.request(1.);
+    assert_eq!(budget.pending(), 1);
+    assert_eq!(budget.usage().retained, size);
+    assert_eq!(worker.pending.borrow().as_ref().unwrap().0, b"note");
+    worker.pending.take();
+    drop(run(next).unwrap());
+    assert_eq!(budget.usage().reserved, 0.);
 }

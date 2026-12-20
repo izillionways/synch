@@ -1,7 +1,8 @@
 #![allow(async_fn_in_trait)]
 use super::*;
 use crate::blob::WorkingBytes;
-use crate::{coordinator::Coordinator, store::read};
+use crate::coordinator::Coordinator;
+use sync_vault_store::read;
 
 pub use crate::coordinator::Check;
 
@@ -110,7 +111,30 @@ pub trait Planning: ReadStore {
     fn local_time(&self) -> Result<crate::rules::LocalTime, Self::Error>;
 }
 
+#[derive(Default)]
+pub struct SnapshotSizes {
+    pub total: f64,
+    pub largest: f64,
+}
+
 pub trait PayloadIo: PathFilter {
+    fn bulk_window(&self) -> Result<Option<u64>, Self::Error> {
+        Ok(None)
+    }
+    async fn snapshot_sizes(
+        &self,
+        _paths: &[String],
+    ) -> Result<Option<SnapshotSizes>, Self::Error> {
+        Ok(None)
+    }
+    async fn reserve_snapshot(
+        &self,
+        slot: usize,
+        bytes: WorkingBytes,
+        _verification_limit: u32,
+    ) -> Result<(), Self::Error> {
+        self.reserve(slot, bytes).await
+    }
     async fn estimate(
         &self,
         downloads: WorkingBytes,

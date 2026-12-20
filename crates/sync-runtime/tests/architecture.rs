@@ -29,9 +29,8 @@ enum Layer {
 
 fn layer(module: &str) -> Layer {
     match module {
-        "checkpoint" | "coordinator" | "memory" | "mutation" | "realtime" | "rules"
-        | "text_merge" | "transport" => Layer::Foundation,
-        "conflict" | "diagnostics" | "store" | "vault" => Layer::Domain,
+        "checkpoint" | "coordinator" | "memory" | "mutation" => Layer::Foundation,
+        "conflict" => Layer::Domain,
         "local" | "recovery" => Layer::Local,
         "pull" | "push" | "reconcile" => Layer::Transfer,
         "scheduler" => Layer::Scheduler,
@@ -333,14 +332,14 @@ fn verify_layers(code: &str) {
 }
 
 #[test]
-#[should_panic(expected = "forbidden dependency: store (Domain) -> application (Application)")]
+#[should_panic(expected = "forbidden dependency: conflict (Domain) -> application (Application)")]
 fn rejects_an_acyclic_upward_dependency_through_a_root_alias() {
     verify_layers(
         "
         pub use RootEngine as Engine;
         pub use self::application::{SyncRuntime as RootEngine};
         mod application { pub struct SyncRuntime; }
-        mod store { mod inner { use super::super::Engine; } }
+        mod conflict { mod inner { use super::super::Engine; } }
     ",
     );
 }
@@ -360,5 +359,5 @@ fn a_new_module_needs_a_layer_even_without_edges() {
 #[test]
 #[should_panic(expected = "name crate root imports")]
 fn a_root_glob_cannot_hide_a_dependency() {
-    verify_layers("mod store { use crate::*; }");
+    verify_layers("mod conflict { use crate::*; }");
 }

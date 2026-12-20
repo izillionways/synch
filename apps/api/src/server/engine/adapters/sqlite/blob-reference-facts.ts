@@ -1,9 +1,7 @@
-import { and, eq, exists, gt, max, ne, sql } from "drizzle-orm";
+import { type SQL, and, eq, exists, gt, isNull, max, ne, not, or, sql } from "drizzle-orm";
 import { QueryBuilder } from "drizzle-orm/sqlite-core";
 
-import { blobs, entries, entryVersions } from "../../../db/do";
-import type { BlobReferenceFacts } from "../../domain/blobs/gc-policy";
-import type { CoordinatorDb } from "./storage-handle";
+import { blobs, entries, entryVersions, objectMembers, transfers } from "../../../db/do";
 
 // Use the same predicates for a single UUID and a correlated blobs query.
 // Drizzle binds UUID parameters through the column encoder and keeps outer
@@ -37,25 +35,31 @@ export function lastHistoryExpiry(now: number, excludingEntryId?: string) {
 		));
 }
 
-/** Both existence checks must see the same transaction snapshot. */
-export function readBlobReferenceFacts(
-	db: Pick<CoordinatorDb, "get">,
-	blobId: string,
-	now: number,
-): BlobReferenceFacts {
-	const row = db.get<{ currentRef: number; historyRef: number }>(sql`
-		SELECT ${currentBlobReference(blobId)} AS currentRef,
-		       ${retainedBlobReference(now, blobId)} AS historyRef
-	`);
-	return {
-		hasCurrentReference: Boolean(row.currentRef),
-		hasRetainedHistory: Boolean(row.historyRef),
-	};
-}
-
 export function blobReferenceColumns(now: number) {
 	return {
 		hasCurrentReference: sql<number>`${currentBlobReference()}`,
 		hasRetainedHistory: sql<number>`${retainedBlobReference(now)}`,
 	};
+}
+
+export function incomingEdge() {
+	return exists(query.select({ one: sql`1` }).from(objectMembers)
+		.where(eq(objectMembers.childId, blobs.blobId)));
+}
+
+export function outgoingEdge() {
+	return exists(query.select({ one: sql`1` }).from(objectMembers)
+		.where(eq(objectMembers.parentId, blobs.blobId)));
+}
+
+export function activeTransfer(now: number) {
+	// Match each partial index exactly. The writer slot is unique per root.
+	const pinned = (direction: SQL) => exists(query.select({ one: sql`1` }).from(transfers)
+		.where(and(eq(transfers.rootId, blobs.blobId), direction,
+			sql`${transfers.phase} IN ('open', 'sealed')`, gt(transfers.expiresAt, now))));
+	return or(pinned(sql`${transfers.direction} = 'upload'`), pinned(sql`${transfers.direction} = 'read'`))!;
+}
+
+export function noObjectPins(now: number) {
+	return and(isNull(blobs.ioUntil), not(incomingEdge()), not(activeTransfer(now)));
 }

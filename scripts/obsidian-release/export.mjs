@@ -34,6 +34,10 @@ for (const dir of [output, artifacts]) {
   }
 }
 const files = ["main.js", "manifest.json", "styles.css"];
+const wasmModules = [
+  "packages/sync-runtime/src/wasm/bindings.js",
+  "packages/vault-crypto/src/wasm/vault-bindings.js",
+];
 const apiBaseUrl = process.env.API_BASE_URL?.trim() || "https://api.synch.run";
 const endpoint = new URL(apiBaseUrl);
 if (endpoint.protocol !== "https:" || endpoint.origin !== apiBaseUrl) {
@@ -68,8 +72,12 @@ try {
   execFileSync("tar", ["-xf", archive, "-C", original]);
 
   exportWorkspace(original, source);
+  buildOriginal(original);
+  for (const path of wasmModules) {
+    cpSync(join(original, path), join(source, path));
+  }
   cpSync(source, verification, { recursive: true });
-  buildBoth(original, verification);
+  buildExport(source, verification);
 
   if (values.check) {
     for (const command of ["lint", "typecheck", "test"]) {
@@ -127,11 +135,12 @@ function exportWorkspace(original, source) {
     "Cargo.lock",
     "rust-toolchain.toml",
     "scripts/build-sync-wasm.mjs",
+    "scripts/test-setup.mjs",
     "pnpm-workspace.yaml",
     "pnpm-lock.yaml",
     "tsconfig.base.json",
+    ".bun-version",
     ".oxlintrc.json",
-    "scripts/oxlint",
     "eslint.config.mjs",
     "manifest.json",
     "versions.json",
@@ -164,7 +173,7 @@ function exportWorkspace(original, source) {
     "build:wasm": workspace.scripts["build:wasm"],
     lint: `${workspace.scripts.lint} && pnpm lint:obsidian`,
     "lint:obsidian": workspace.scripts["lint:obsidian"],
-    test: "pnpm -r --if-present run test --run",
+    test: "pnpm -r --parallel --if-present run test",
     typecheck: "pnpm -r --if-present run typecheck",
   };
   writeJson(join(source, "package.json"), workspace);
@@ -172,16 +181,27 @@ function exportWorkspace(original, source) {
   writeFileSync(join(source, ".gitignore"), "target/\nnode_modules/\ndist/\n.env\n/main.js\n/styles.css\n");
 }
 
-function buildBoth(original, verification) {
-  const install = ["install", "--frozen-lockfile"];
-  execFileSync("pnpm", ["--filter", ".", "--filter", filter, ...install], {
+function buildOriginal(original) {
+  execFileSync("pnpm", ["--filter", ".", "--filter", filter, "install", "--frozen-lockfile"], {
     cwd: original, stdio: "inherit", env,
   });
   execFileSync("pnpm", ["build:plugin"], {
     cwd: original, stdio: "inherit", env: { ...env, API_BASE_URL: apiBaseUrl },
   });
-  execFileSync("pnpm", install, { cwd: verification, stdio: "inherit", env });
-  execFileSync("pnpm", ["build"], { cwd: verification, stdio: "inherit", env });
+}
+
+function buildExport(source, verification) {
+  const options = { cwd: verification, stdio: "inherit", env };
+  execFileSync("pnpm", ["install", "--frozen-lockfile"], options);
+  execFileSync("pnpm", ["build"], options);
+
+  // Reproduce the shipped modules from the exported Rust sources and generate test fixtures.
+  execFileSync("pnpm", ["build:wasm"], options);
+  for (const path of wasmModules) {
+    for (const file of [path, path.replace(/\.js$/, ".d.ts")]) {
+      assert.equal(sha256(join(verification, file)), sha256(join(source, file)), `Wasm build differs for ${file}`);
+    }
+  }
 }
 
 function compareBuilds(original, verification) {

@@ -1,127 +1,7 @@
 use super::*;
-use crate::{local_fixture::EmptyOwners, store::fixture::*};
-use futures_util::FutureExt;
-use serde_json::{Value, json};
-use std::pin::pin;
-
-fn block(store: &Memory, id: &str, size: Option<u64>) -> Value {
-    let mut row = mutation(id);
-    row["status"] = json!("blocked");
-    row["blockedReason"] = json!("file_too_large");
-    row["blockedEncryptedSizeBytes"] = json!(size);
-    row["blockedMaxFileSizeBytes"] = json!(10);
-    apply(store, json!({"markDirty":{"mutation":row}})).unwrap();
-    row
-}
-
-#[test]
-fn changed_limits_release_only_eligible_mutations_and_preserve_identity() {
-    let store = Memory::default();
-    let state = Coordinator::default();
-    block(&store, "equal", Some(100));
-    block(&store, "larger", Some(101));
-    block(&store, "unknown", None);
-    let mut path = block(&store, "path", Some(1));
-    path["blockedReason"] = json!("incompatible_path");
-    apply(&store, json!({"markDirty":{"mutation":path}})).unwrap();
-
-    let changes = Changes::default();
-    block_on(unblock::<_, _, String>(
-        &state,
-        &EmptyOwners,
-        &store,
-        100,
-        &changes,
-    ))
-    .unwrap();
-    assert!(changes.changed());
-    let row = ask(&store, json!({"dirty":"equal"}));
-    assert_eq!(row["mutationId"], "m-equal");
-    assert_eq!(row["encryptedMetadata"], "sealed");
-    assert_eq!(row["baseRevision"], 1);
-    for field in [
-        "status",
-        "blockedReason",
-        "blockedEncryptedSizeBytes",
-        "blockedMaxFileSizeBytes",
-    ] {
-        assert!(row.get(field).is_none(), "{field}");
-    }
-    assert_eq!(
-        store
-            .get("larger")
-            .unwrap()
-            .pending_blocked_encrypted_size_bytes,
-        Some(101)
-    );
-    let changes = Changes::default();
-    block_on(unblock::<_, _, String>(
-        &state,
-        &EmptyOwners,
-        &store,
-        0,
-        &changes,
-    ))
-    .unwrap();
-    assert!(changes.changed());
-    let changes = Changes::default();
-    block_on(unblock::<_, _, String>(
-        &state,
-        &EmptyOwners,
-        &store,
-        0,
-        &changes,
-    ))
-    .unwrap();
-    assert!(!changes.changed());
-    assert_eq!(
-        store.get("path").unwrap().pending_status,
-        Some(store::Status::Blocked)
-    );
-}
-
-#[test]
-fn rechecks_the_current_mutation_after_waiting_for_the_entry_lock() {
-    for (field, value) in [
-        ("blockedEncryptedSizeBytes", json!(150)),
-        ("blockedReason", json!("incompatible_path")),
-        ("baseRevision", json!(3)),
-        ("mutationId", json!("replacement")),
-    ] {
-        let store = Memory::default();
-        let state = Coordinator::default();
-        let mut row = block(&store, "a", Some(50));
-        let guard = block_on(
-            state
-                .request(
-                    Resources {
-                        entries: vec!["a".into()],
-                        paths: vec![],
-                    },
-                    None,
-                )
-                .resolve(&EmptyOwners),
-        )
-        .unwrap();
-        let changes = Changes::default();
-        let mut work = pin!(unblock::<_, _, String>(
-            &state,
-            &EmptyOwners,
-            &store,
-            100,
-            &changes
-        ));
-        assert!(work.as_mut().now_or_never().is_none());
-        row[field] = value.clone();
-        apply(&store, json!({"markDirty":{"mutation":row}})).unwrap();
-        drop(guard);
-        block_on(work).unwrap();
-        assert!(!changes.changed(), "{field}");
-        let current = ask(&store, json!({"dirty":"a"}));
-        assert_eq!(current["status"], "blocked");
-        assert_eq!(current[field], value);
-    }
-}
+use crate::test_support::Memory;
+use serde_json::json;
+use sync_vault_store::fixture::*;
 
 struct Paths;
 impl MetadataReader for Paths {
@@ -165,15 +45,18 @@ fn every_blocked_reason_survives_reopening_and_appears_in_warnings() {
 }
 
 #[test]
-fn only_a_missing_reason_gets_the_legacy_size_default() {
-    assert_eq!(Reason::from_stored(None), Ok(Reason::FileTooLarge));
+fn invalid_reasons_are_rejected() {
+    assert!(Reason::from_stored(None).is_err());
     assert!(Reason::from_stored(Some("unknown")).is_err());
 }
 
 #[test]
-fn remote_warnings_replace_local_sizes_in_place_and_ignore_deleted_or_portable_paths() {
+fn remote_warnings_deduplicate_paths_and_ignore_deleted_or_portable_paths() {
     let store = Memory::default();
-    block(&store, "local", Some(123));
+    let mut row = mutation("local");
+    row["status"] = json!("blocked");
+    row["blockedReason"] = json!("incompatible_path");
+    apply(&store, json!({"markDirty":{"mutation":row}})).unwrap();
     for (id, path, deleted) in [
         ("a", "CON.txt", false),
         ("b", "한글:1.md", false),
@@ -191,49 +74,5 @@ fn remote_warnings_replace_local_sizes_in_place_and_ignore_deleted_or_portable_p
     );
     for warning in warnings {
         assert_eq!(warning.reason, Reason::IncompatiblePath);
-        assert_eq!(warning.encrypted_size_bytes, None);
-        assert_eq!(warning.max_file_size_bytes, None);
     }
-}
-
-#[test]
-fn a_later_store_failure_preserves_the_release_and_its_notification() {
-    let store = Memory::default();
-    let state = Coordinator::default();
-    for id in ["a", "b"] {
-        block(&store, id, Some(20));
-    }
-    let guard = block_on(
-        state
-            .request(
-                Resources {
-                    entries: vec!["b".into()],
-                    paths: vec![],
-                },
-                None,
-            )
-            .resolve(&EmptyOwners),
-    )
-    .unwrap();
-    let changes = Changes::default();
-    let mut work = pin!(unblock::<_, _, String>(
-        &state,
-        &EmptyOwners,
-        &store,
-        20,
-        &changes
-    ));
-    assert!(work.as_mut().now_or_never().is_none());
-    assert!(changes.changed());
-    store.offline.set(true);
-    drop(guard);
-    let mut notified = false;
-    let result = changes.finish(block_on(work), || {
-        notified = true;
-        Err("notification failed".into())
-    });
-    assert_eq!(result.unwrap_err(), "store offline");
-    assert!(notified);
-    assert!(ask(&store, json!({"dirty":"a"})).get("status").is_none());
-    assert_eq!(ask(&store, json!({"dirty":"b"}))["status"], "blocked");
 }

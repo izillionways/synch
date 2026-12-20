@@ -10,9 +10,9 @@ use base64::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sync_platform::{AES_GCM_NONCE_BYTES as NONCE_BYTES, Bytes, Crypto};
+use sync_platform::{AES_GCM_NONCE_BYTES as NONCE_BYTES, Bytes, Crypto, trim_js};
 
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Operation {
     Upsert,
@@ -54,6 +54,7 @@ impl<'a> Context<'a> {
 }
 
 mod blob_v2;
+pub(crate) mod v3;
 pub use blob_v2::{BLOB_HEADER_BYTES, encrypted_blob_size};
 
 /// One cipher per operation, including retries. A failed key lookup does not
@@ -231,11 +232,6 @@ fn metadata_aad(context: &Context<'_>) -> Vec<u8> {
     .into_bytes()
 }
 
-/// JavaScript `String.prototype.trim`, which earlier clients used.
-fn js_trim(value: &str) -> &str {
-    value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-}
-
 /// Matches `atob`, which earlier clients used: ASCII whitespace is ignored and
 /// padding is optional.
 fn decode_base64<E>(value: &str) -> Result<Vec<u8>, Error<E>> {
@@ -278,7 +274,7 @@ fn parse_envelope<E>(value: &str) -> Result<([u8; NONCE_BYTES], Vec<u8>), Error<
         }
     }
     let text = |name, missing: &str| match field(name) {
-        Some(Value::String(text)) if !js_trim(text).is_empty() => Ok(text.as_str()),
+        Some(Value::String(text)) if !trim_js(text).is_empty() => Ok(text.as_str()),
         _ => Err(format(missing)),
     };
     let nonce = text("nonce", "Encrypted sync payload is missing a nonce.")?;
@@ -302,13 +298,13 @@ fn parse_metadata<E>(value: &str) -> Result<Metadata, Error<E>> {
         _ => return Err(format("Sync metadata must decode to an object.")),
     };
     let path = match record.get("path") {
-        Some(Value::String(path)) if !js_trim(path).is_empty() => path.clone(),
+        Some(Value::String(path)) if !trim_js(path).is_empty() => path.clone(),
         _ => return Err(missing_path()),
     };
     let hash = match record.get("hash") {
         None => return Err(format("Sync metadata is missing a hash.")),
         Some(Value::Null) => None,
-        Some(Value::String(hash)) if !js_trim(hash).is_empty() => Some(js_trim(hash).to_owned()),
+        Some(Value::String(hash)) if !trim_js(hash).is_empty() => Some(trim_js(hash).to_owned()),
         Some(_) => {
             return Err(format(
                 "Sync metadata hash must be a non-empty string or null.",

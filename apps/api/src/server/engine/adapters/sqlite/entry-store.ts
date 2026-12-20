@@ -1,9 +1,11 @@
+import { revisionContent } from "../../domain/replication/projections";
 import type {
 	CurrentEntry,
 	CommittedEntry,
+	MutationHead,
 } from "../../domain/replication/revision";
-import { and, asc, desc, eq, exists, gt, inArray, isNotNull, lt, lte, or, sql } from "drizzle-orm";
-import { compareIds, idBatches } from "./id-batches";
+import { and, asc, desc, eq, exists, gt, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { compareIds, idBatches, lookupBatches } from "./id-batches";
 
 import * as doSchema from "../../../db/do";
 import type { DeletedEntryPageCursor, EntryStatePageCursor } from "../../domain/replication/types";
@@ -11,7 +13,7 @@ import type {
 	DeletedEntry,
 	EntryState,
 } from "../../domain/replication/projections";
-import type { CoordinatorStorageHandle } from "./storage-handle";
+import { runChanges, type CoordinatorStorageHandle } from "./storage-handle";
 
 function stateFilter(since: number, target: number, after: EntryStatePageCursor | null, ids?: string[]) {
 	const { entries } = doSchema;
@@ -44,6 +46,7 @@ export class CoordinatorEntryStore {
 			revision: entries.revision,
 			blobId: entries.blobId,
 			blobSize: blobs.sizeBytes,
+			kind: blobs.kind,
 			encryptedMetadata: entries.encryptedMetadata,
 			deleted: entries.deleted,
 			updatedSeq: entries.updatedSeq,
@@ -62,8 +65,9 @@ export class CoordinatorEntryStore {
 			rows.sort((a, b) => a.updatedSeq - b.updatedSeq || compareIds(a.entryId, b.entryId));
 			rows.length = Math.min(rows.length, limit);
 		}
-		return rows.map(row => ({
+		return rows.map(({ kind, ...row }) => ({
 			...row,
+			...revisionContent(row.deleted ? null : row.blobId, kind, row.blobSize),
 			blobSize: row.deleted ? null : row.blobSize,
 			deleted: Boolean(row.deleted),
 		}));
@@ -83,12 +87,10 @@ export class CoordinatorEntryStore {
 		})
 			.from(entries)
 			.where(and(
-				eq(entries.deleted, 1),
+				sql`${entries.deleted} = 1`,
 				gt(entries.revision, 0),
-				before ? or(
-					lt(entries.updatedAt, before.deletedAt),
-					and(eq(entries.updatedAt, before.deletedAt), lt(entries.entryId, before.entryId)),
-				) : undefined,
+				before ? sql`(${entries.updatedAt}, ${entries.entryId}) <
+					(${before.deletedAt}, ${sql.param(before.entryId, entries.entryId)})` : undefined,
 				exists(this.handle.db.select({ id: entryVersions.entryId }).from(entryVersions).where(and(
 					eq(entryVersions.entryId, entries.entryId),
 					eq(entryVersions.opType, "upsert"),
@@ -101,63 +103,55 @@ export class CoordinatorEntryStore {
 			.all();
 	}
 
-	readEntry(entryId: string): CurrentEntry | null {
-		const row = this.handle.db
-			.select({
-				entryId: doSchema.entries.entryId,
-				revision: doSchema.entries.revision,
-				blobId: doSchema.entries.blobId,
-				encryptedMetadata: doSchema.entries.encryptedMetadata,
-				deleted: doSchema.entries.deleted,
-				updatedSeq: doSchema.entries.updatedSeq,
-				lastMutationId: doSchema.entries.lastMutationId,
-			})
-			.from(doSchema.entries)
-			.where(eq(doSchema.entries.entryId, entryId))
-			.limit(1)
-			.get();
-
-		return row
-			? {
-					entryId: row.entryId,
-					revision: Number(row.revision),
-					blobId: row.blobId,
-					encryptedMetadata: row.encryptedMetadata,
-					deleted: Number(row.deleted) !== 0,
-					updatedSeq: Number(row.updatedSeq),
-					lastMutationId: row.lastMutationId,
-				}
-			: null;
+	readMutationHeads(entryIds: readonly string[]): MutationHead[] {
+		const { entries } = doSchema;
+		const lookup = (id: string) => this.handle.db.select({
+			entryId: entries.entryId,
+			revision: entries.revision,
+			updatedSeq: entries.updatedSeq,
+			lastMutationId: entries.lastMutationId,
+		}).from(entries).where(eq(entries.entryId, id));
+		return lookupBatches(entryIds, lookup).flatMap(query => query.all());
 	}
+
+	readEntries(entryIds: readonly string[]): CurrentEntry[] {
+		const { entries } = doSchema;
+		const lookup = (id: string) => this.handle.db.select({
+			entryId: entries.entryId,
+			revision: entries.revision,
+			blobId: entries.blobId,
+			encryptedMetadata: entries.encryptedMetadata,
+			deleted: entries.deleted,
+			updatedSeq: entries.updatedSeq,
+			lastMutationId: entries.lastMutationId,
+		}).from(entries).where(eq(entries.entryId, id));
+		return lookupBatches(entryIds, lookup).flatMap(query => query.all())
+			.map(row => ({ ...row, deleted: Boolean(row.deleted) }));
+	}
+
+	readEntry(entryId: string): CurrentEntry | null {
+		return this.readEntries([entryId])[0] ?? null;
+	}
+
 	upsertEntry(input: CommittedEntry): void {
-		this.handle.db
+		const { entryId, deleted, ...revision } = input;
+		const values = { ...revision, deleted: deleted ? 1 : 0 };
+		const insert = this.handle.db
 			.insert(doSchema.entries)
-			.values({
-				entryId: input.entryId,
-				revision: input.revision,
-				blobId: input.blobId,
-				encryptedMetadata: input.encryptedMetadata,
-				deleted: input.deleted ? 1 : 0,
-				updatedSeq: input.updatedSeq,
-				updatedAt: input.updatedAt,
-				updatedByUserId: input.updatedByUserId,
-				updatedByLocalVaultId: input.updatedByLocalVaultId,
-				lastMutationId: input.lastMutationId,
-			})
-			.onConflictDoUpdate({
-				target: doSchema.entries.entryId,
-				set: {
-					revision: input.revision,
-					blobId: input.blobId,
-					encryptedMetadata: input.encryptedMetadata,
-					deleted: input.deleted ? 1 : 0,
-					updatedSeq: input.updatedSeq,
-					updatedAt: input.updatedAt,
-					updatedByUserId: input.updatedByUserId,
-					updatedByLocalVaultId: input.updatedByLocalVaultId,
-					lastMutationId: input.lastMutationId,
-				},
-			})
-			.run();
+			.values({ entryId, ...values })
+			.onConflictDoUpdate({ target: doSchema.entries.entryId, set: values });
+		if (runChanges(this.handle, insert) !== 1) throw new Error("Could not persist entry revision");
+	}
+
+	updateMetadata(input: CommittedEntry): void {
+		const { entries } = doSchema;
+		// Keep the blob index untouched for renames and other metadata-only edits.
+		const update = this.handle.db.update(entries).set({
+			revision: input.revision, encryptedMetadata: input.encryptedMetadata,
+			updatedSeq: input.updatedSeq, updatedAt: input.updatedAt,
+			updatedByUserId: input.updatedByUserId, updatedByLocalVaultId: input.updatedByLocalVaultId,
+			lastMutationId: input.lastMutationId,
+		}).where(eq(entries.entryId, input.entryId));
+		if (runChanges(this.handle, update) !== 1) throw new Error("Could not persist entry revision");
 	}
 }

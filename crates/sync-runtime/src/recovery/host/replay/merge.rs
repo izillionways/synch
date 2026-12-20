@@ -22,8 +22,8 @@ pub(super) async fn run<H: Host>(
     replay_merge(&io, &io.base, run).await
 }
 
-async fn read_base64<H: BlobIo>(
-    host: &H,
+async fn read_base64<H: Host>(
+    files: &Files<'_, H>,
     ciphertext: &str,
     blob_id: &str,
     hash: &str,
@@ -31,7 +31,7 @@ async fn read_base64<H: BlobIo>(
     let bytes = STANDARD
         .decode(ciphertext)
         .map_err(|_| H::invalid("Interrupted write has invalid ciphertext."))?;
-    read_staged(host, &H::Bytes::from_vec(bytes), blob_id, hash).await
+    read_staged(files, H::Bytes::from_vec(bytes), blob_id, hash).await
 }
 
 pub(crate) async fn preserve_merge<H: Host>(
@@ -85,14 +85,14 @@ impl<'a, H: Host> MergeReplay<'a, H> {
             .staged
             .as_ref()
             .ok_or_else(|| H::invalid("Missing staged merge"))?;
+        // Both direct conflict preservation and partial-write recovery can
+        // decode this payload. Charge it once, before the first decode.
+        self.files
+            .reservation
+            .retain(staged.merged_ciphertext.len() as f64 * 4.0)?;
         let m = &self.journal.intent.mutation;
-        let bytes = read_base64(
-            self.files.host,
-            &staged.merged_ciphertext,
-            &m.blob_id,
-            &m.hash,
-        )
-        .await?;
+        let bytes =
+            read_base64(&self.files, &staged.merged_ciphertext, &m.blob_id, &m.hash).await?;
         let merged = (m.hash.clone(), bytes);
         *self.journal.merged.borrow_mut() = Some(merged.clone());
         Ok(merged)
@@ -145,9 +145,6 @@ impl<H: Host> MergeIo for MergeReplay<'_, H> {
             .as_ref()
             .ok_or_else(|| H::invalid("Missing staged merge"))?;
         let files = &self.files;
-        files.reservation.retain(
-            (staged.source_ciphertext.len() + staged.merged_ciphertext.len()) as f64 * 4.0,
-        )?;
         let (_, received) = self.read_merged().await?;
         let disk = self.disk.borrow().clone();
         let Some((_, disk)) = disk.filter(|_| check) else {
@@ -156,14 +153,19 @@ impl<H: Host> MergeIo for MergeReplay<'_, H> {
         if !files.host.comparable(&disk, &intent.path)? {
             return Ok(false);
         }
+        files
+            .reservation
+            .retain(staged.source_ciphertext.len() as f64 * 4.0)?;
         let previous = read_base64(
-            files.host,
+            files,
             &staged.source_ciphertext,
             &staged.source_blob_id,
             &intent.source_hash,
         )
         .await?;
-        Ok(interrupted(&disk, &previous, &received))
+        Ok(sync_vault_io::matches_partial_write(
+            &disk, &previous, &received,
+        ))
     }
     async fn mark_installed(&self) -> Result<(), H::Error> {
         save_merge(

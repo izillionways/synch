@@ -5,20 +5,22 @@ use crate::{
     Replica, SyncRuntime,
     crypto::Cipher,
     scheduler::connection::{Abort, Events, Isolated, IsolatedSessions, Lifetime, Socket},
-    store::fixture::apply,
 };
 use std::rc::Rc;
 use sync_native::NativeCrypto;
+use sync_vault_store::fixture::apply;
 use zeroize::Zeroizing;
 
 type Engine = SyncRuntime<Rc<Server>, Rc<Vault>>;
 
 #[derive(Default)]
 pub(crate) struct Server {
+    pub(super) v3: Cell<bool>,
     cursor: Cell<u64>,
     pub(super) opened: RefCell<Vec<u64>>,
     pub(super) watching_storage: Cell<bool>,
     pub(super) closed: Cell<usize>,
+    disconnected: Cell<bool>,
     pub(super) authorizing: Gate,
     pub(super) opening: Gate,
 }
@@ -40,10 +42,29 @@ impl Socket for Rc<Server> {
     }
     fn close(&self) -> Result<()> {
         self.closed.set(self.closed.get() + 1);
+        self.disconnected.set(true);
         Ok(())
     }
-    fn supports_presence(&self) -> bool {
-        false
+    fn protocol_error() -> Self::Error {
+        "Unexpected sync protocol".into()
+    }
+    fn negotiated(&self) -> Result<crate::realtime::NegotiatedSession> {
+        use crate::realtime::{Capabilities, Deployment, NegotiatedSession, SyncProtocol};
+        if self.disconnected.get() {
+            return Err("socket closed".into());
+        }
+        Ok(NegotiatedSession {
+            capabilities: Capabilities {
+                deployment: Deployment::SelfHosted,
+                api_version: None,
+                presence: false,
+            },
+            protocol: if self.v3.get() {
+                SyncProtocol::V3
+            } else {
+                SyncProtocol::V2
+            },
+        })
     }
     fn storage(&self, enabled: bool) -> Result<()> {
         self.watching_storage.set(enabled);
@@ -106,6 +127,7 @@ impl Isolated for Session {
     async fn open(&self, _: (), cursor: u64, _: Rc<Events<Self::Socket>>) -> Result<Self::Socket> {
         self.server.opened.borrow_mut().push(cursor);
         self.server.opening.wait().await;
+        self.server.disconnected.set(false);
         Ok(self.server.clone())
     }
 }
@@ -331,7 +353,7 @@ fn a_failed_write_can_replay_the_same_page_from_the_previous_cursor() {
 
 #[test]
 fn pending_and_blocked_edits_reject_before_opening_a_socket() {
-    for reason in [None, Some("file_too_large"), Some("incompatible_path")] {
+    for reason in [None, Some("incompatible_path")] {
         let d = Device::new(Vault::record_plans(vec![]), 0);
         d.vault.disk.edit("a", "a.md", "local", 0);
         if let Some(reason) = reason {

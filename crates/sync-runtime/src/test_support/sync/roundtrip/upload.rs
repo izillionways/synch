@@ -1,5 +1,5 @@
 use super::*;
-use push::payload::{ContentHost, Host, Uploaded};
+use push::v2::payload::{ContentHost, Host, Uploaded};
 use sync_content::ports;
 
 #[derive(Clone, Copy, Default)]
@@ -69,7 +69,14 @@ impl Host for &Device {
     async fn reserve(&self, bytes: f64) -> Result<Self::Reservation> {
         self.disk().budget().request(bytes).await
     }
-    async fn upload(&self, id: &str, _: &str, b: &Vec<u8>, _: &Self::Transfer) -> Result<Uploaded> {
+    async fn upload(
+        &self,
+        id: &str,
+        _: &str,
+        b: Vec<u8>,
+        _hold: crate::memory::Hold,
+        _: &Self::Transfer,
+    ) -> Result<Uploaded> {
         if let Some(log) = &self.upload_log {
             log.stages.borrow_mut().push("upload".into());
         }
@@ -79,7 +86,7 @@ impl Host for &Device {
         if self.live.quota_exceeded.get() {
             return Ok(Uploaded::Quota);
         }
-        self.remote.blobs.borrow_mut().insert(id.into(), b.clone());
+        self.remote.blobs.borrow_mut().insert(id.into(), b);
         Ok(Uploaded::Ready)
     }
     fn retry_cache(&self) -> &crate::memory::RetryCache<Vec<u8>, String> {
@@ -130,7 +137,7 @@ impl workspace::Files for Disk {
         Ok(self.indexed_path(p).map(|_| p.into()))
     }
     async fn copy(&self, path: &str) -> Result<String> {
-        crate::vault::conflict_copy(&self.writer, path, TEST_TIME, "copy", async || {
+        sync_vault_io::conflict_copy(&self.writer, path, TEST_TIME, "copy", async || {
             Ok(self.writer.files.borrow()[path].clone())
         })
         .await
@@ -218,12 +225,18 @@ impl<'a> adapter::Host for Session<'a> {
         "stalled".into()
     }
     type Payload = Vec<Value>;
-    fn encode(&self, rows: &[push::commit::WireMutation<'_>]) -> Result<Vec<Value>> {
+    fn encode_v2(&self, rows: &[push::v2::WireMutation<'_>]) -> Result<Vec<Value>> {
         rows.iter()
             .map(|row| serde_json::to_value(row).map_err(|e| e.to_string()))
             .collect()
     }
-    async fn send(&self, rows: Vec<Value>) -> Result<Vec<push::commit::Reply>> {
+    async fn send(
+        &self,
+        request: crate::realtime::Request,
+        rows: Vec<Value>,
+    ) -> Result<Vec<push::commit::Reply>> {
+        use crate::realtime::{Request, V2Request};
+        assert_eq!(request, Request::V2(V2Request::CommitMany));
         if self
             .live
             .as_ref()

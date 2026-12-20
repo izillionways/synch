@@ -1,7 +1,8 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it } from "bun:test";
+import { nativeBuildArgs } from "./cli";
 import { runComparisonSample } from "./comparison-sample";
 import { SyncMetrics } from "./metrics";
 import { scenarios } from "./profiles";
@@ -11,13 +12,24 @@ let temporary: string;
 beforeEach(async () => { temporary = await mkdtemp(join(tmpdir(), "synch-comparison-test-")); });
 afterEach(async () => { await rm(temporary, { recursive: true, force: true }); });
 
+it("uses the same native worker across the vault store crate split", async () => {
+  const legacy = nativeBuildArgs(temporary);
+  const store = join(temporary, "crates/sync-vault-store");
+  await mkdir(store, { recursive: true });
+  await writeFile(join(store, "Cargo.toml"), "");
+  const [command, ...args] = nativeBuildArgs(temporary);
+  expect(command).toBe("build");
+  expect(args).toContain("sync-benchmark-worker");
+  expect(legacy).toEqual(["rustc", ...args, "--", "--check-cfg=cfg(synch_legacy_store)", "--cfg=synch_legacy_store"]);
+});
+
 function report(): Report {
   return {
-    schemaVersion: 1, kind: "run", runtime: "node", definition: "a".repeat(64),
+    schemaVersion: 1, kind: "run", runtime: "self-host", definition: "a".repeat(64),
     source: { commit: "b".repeat(40), dirtyHash: null, lockfile: "c".repeat(64) }, environment: { node: "v24" },
     options: { iterations: 1, warmup: 0, isolation: "fresh-process/prepared-session" },
     scenarios: [{ scenario: scenarios[3], samples: [{ rehearsal: false, status: "passed", error: null, preparationMs: 10, verificationMs: 5,
-      fixture: { fingerprint: "d".repeat(64), files: 1, bytes: 100, changedBytes: 100 }, policy: { storageLimitBytes: 0, maxFileSizeBytes: 0 },
+      fixture: { fingerprint: "d".repeat(64), files: 1, bytes: 100, changedBytes: 100 }, policy: { storageLimitBytes: 0 },
       metrics: { ...new SyncMetrics().snapshot(), totalMs: 100, pageRequests: 1, downloadRequests: 1, downloadedBytes: 100 },
     }] }],
   };

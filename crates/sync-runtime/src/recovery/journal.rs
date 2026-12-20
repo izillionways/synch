@@ -1,7 +1,7 @@
 use super::ReplayOutcome;
 use super::host::{Files, Host, Intent, Stored};
 use crate::coordinator::{Coordinator, Guard, Resources, Store, retry};
-use sync_content::memory::Reservation as _;
+use sync_resources::memory::Reservation as _;
 
 /// Acquire before loading the first ciphertext. Retries reload under the same
 /// budget, and dropping a suspended replay releases it.
@@ -63,8 +63,12 @@ impl<H: Host> Reservation<'_, H> {
 impl<H: Host> LockedJournal<'_, H> {
     async fn replay(self) -> Result<bool, H::Error> {
         let stage = match &self.stored.intent {
-            Intent::Download(intent) => Some(intent.journal_id.clone()),
-            Intent::Merge(_) => None,
+            // Host captures own their entire staging namespace. A legacy
+            // create temp file with the same ID does not belong to them.
+            Intent::Download(intent) if intent.captured_hash.is_none() => {
+                Some(intent.journal_id.clone())
+            }
+            _ => None,
         };
         let id = self.stored.intent.entry_id().to_owned();
         match self.files.replay(self.stored).await? {
@@ -89,7 +93,7 @@ pub async fn recover<H: Host>(
     host: &H,
 ) -> Result<bool, H::Error> {
     host.for_write()?.restore_files().await?;
-    let mut complete = true;
+    let mut deferred = std::collections::HashSet::new();
     for id in host.journal_ids().await? {
         let reservation = Reservation(Files {
             host,
@@ -100,13 +104,18 @@ pub async fn recover<H: Host>(
             |error| owners.changed(error),
         )
         .await?;
-        match discovery {
-            Discovery::Gone => {}
-            Discovery::Excluded => complete = false,
+        let resolved = match discovery {
+            Discovery::Gone => true,
+            Discovery::Excluded => false,
             // Keep the download/merge executor off every scan and sync future's
             // stack. Allocate it only when this vault has an intent to replay.
-            Discovery::Ready(journal) => complete &= Box::pin(journal.replay()).await?,
+            Discovery::Ready(journal) => Box::pin(journal.replay()).await?,
+        };
+        if !resolved {
+            deferred.insert(id);
         }
     }
+    let complete = deferred.is_empty();
+    coordinator.deferred_recovery(deferred);
     Ok(complete)
 }

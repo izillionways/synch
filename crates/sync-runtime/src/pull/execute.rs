@@ -6,8 +6,9 @@ use super::{
     Application, AppliedFiles, ApplyFailure, Check, Conflict, DiskExpectation, FileEvent, Locks,
     application::Observation, payload,
 };
-use crate::store::{Invalid, Lookup, Op, Record, Tables, run};
+use crate::recovery::host::{FileIo, WriteGuard};
 use std::rc::Rc;
+use sync_vault_store::{Invalid, Lookup, Op, Record, Tables, run};
 
 #[derive(serde::Deserialize)]
 pub struct ExpectedFile {
@@ -23,6 +24,7 @@ pub struct JournalPlan<'a> {
     pub pending_mutation_id: Option<&'a str>,
     pub local_path: Option<&'a str>,
     pub text: bool,
+    pub capture_id: Option<&'a str>,
 }
 
 #[allow(async_fn_in_trait)]
@@ -81,7 +83,7 @@ pub trait Apply {
 // exact locked records together so path swaps and progress counts are atomic.
 async fn snapshot<S: Tables>(store: &S, locks: &Locks) -> Result<Vec<Option<Record>>, S::Error> {
     let lookups: Vec<_> = locks.entry_ids.iter().cloned().map(Lookup::Id).collect();
-    let rows = crate::store::read_checked(store, &lookups).await?;
+    let rows = sync_vault_store::read_checked(store, &lookups).await?;
     locks
         .entry_ids
         .iter()
@@ -89,6 +91,9 @@ async fn snapshot<S: Tables>(store: &S, locks: &Locks) -> Result<Vec<Option<Reco
         .map(|(id, mut rows)| {
             if rows.len() > 1 || rows.first().is_some_and(|r| r.entry_id != *id) {
                 return Err(Invalid("Unexpected pull snapshot entry".into()).into());
+            }
+            if rows.first().is_some_and(Record::has_v3) {
+                return Err(Invalid("Cannot apply a legacy pull over v3 state".into()).into());
             }
             Ok(rows.pop())
         })
@@ -111,10 +116,12 @@ pub async fn execute<A: Apply>(
     };
 
     // Cleanup can be replayed. Never restore the snapshot after commit.
-    cleanup(io, app, check).await.map_err(|error| {
-        io.invalidate();
-        ApplyFailure::AfterCommit(error)
-    })?;
+    cleanup(io, app, check, progress.captures)
+        .await
+        .map_err(|error| {
+            io.invalidate();
+            ApplyFailure::AfterCommit(error)
+        })?;
     Ok(applied)
 }
 
@@ -202,7 +209,23 @@ async fn cleanup<A: Apply>(
     io: &A,
     app: &Application,
     check: Check<'_, A::Error>,
+    captures: Vec<(String, String)>,
 ) -> Result<(), A::Error> {
+    use sync_resources::memory::Reservation;
+    for (entry, operation) in captures {
+        // Cleanup rechecks the private files after the database commit.
+        // A cancelled host promise must keep the batch reservation alive.
+        let payload = io.payload(&entry)?;
+        let host = io.recovery_host(check)?;
+        payload
+            .reservation
+            .pin()?
+            .scope(
+                host.for_write()?
+                    .finish_replacement(&operation, payload.verification_limit),
+            )
+            .await?;
+    }
     for id in &app.cleanup {
         check("pull")?;
         io.cleanup(id).await?;

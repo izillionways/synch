@@ -4,9 +4,10 @@ use super::{Host, Loaded, Payload, Prepared, PreparedSlot, RecoveryFor};
 use crate::{
     pull::{DiskExpectation, ExpectedFile, JournalPlan},
     recovery::host as recovery,
-    vault,
 };
 use std::rc::Rc;
+use sync_resources::memory::Reservation;
+use sync_vault_io::{ContentInstaller, Writer};
 
 impl<H: Host> Payload<H> {
     pub(crate) async fn journal(
@@ -20,26 +21,29 @@ impl<H: Host> Payload<H> {
             Some(Prepared::RemoteText { source }) => Some(source),
             _ => None,
         };
-        recovery::install_download(
-            host,
-            recovery::Download {
-                revision: &blob.revision,
-                path: &blob.path,
-                previous: blob.previous.as_ref(),
-                content: &blob.content,
-                transfer: &blob.transfer,
-                ciphertext: blob.ciphertext.as_ref(),
-            },
-            recovery::InstallPlan {
-                expected: plan.expected_hash,
-                pending: plan.pending_mutation_id,
-                local_path: plan.local_path,
-                text: plan.text,
-                merge_source,
-            },
-            &self.reservation,
-        )
-        .await
+        self.reservation
+            .pin()?
+            .scope(recovery::install_download(
+                host,
+                recovery::Download {
+                    revision: &blob.revision,
+                    path: &blob.path,
+                    previous: blob.previous.as_ref(),
+                    transfer: &blob.transfer,
+                    ciphertext: blob.ciphertext.as_ref(),
+                },
+                &blob.content,
+                recovery::InstallPlan {
+                    expected: plan.expected_hash,
+                    pending: plan.pending_mutation_id,
+                    local_path: plan.local_path,
+                    text: plan.text,
+                    capture_id: plan.capture_id,
+                    merge_source,
+                },
+                &self.reservation,
+            ))
+            .await
     }
 }
 
@@ -106,28 +110,37 @@ impl<H: Host> PreparedSlot<H> {
     pub async fn create_conflict_copy(
         &self,
         path: &str,
-        writer: &impl vault::Writer<Bytes = H::Bytes, Error = H::Error>,
+        writer: &impl Writer<Bytes = H::Bytes, Error = H::Error>,
     ) -> Result<bool, H::Error> {
-        let bytes = self
-            .payload()?
+        let payload = self.payload()?;
+        let bytes = payload
             .copies
             .borrow()
             .get(path)
             .cloned()
             .ok_or_else(|| H::invalid("Missing conflict copy"))?;
-        vault::create(writer, path, &bytes, &self.content.host.uuid()?).await
+        payload
+            .reservation
+            .pin()?
+            .scope(sync_vault_io::create(
+                writer,
+                path,
+                &bytes,
+                &self.content.host.uuid()?,
+            ))
+            .await
     }
     pub async fn install(
         &self,
         id: &str,
         expected: &DiskExpectation,
-        writer: &impl vault::Writer<Bytes = H::Bytes, Error = H::Error>,
+        writer: &impl Writer<Bytes = H::Bytes, Error = H::Error>,
     ) -> Result<bool, H::Error> {
         use DiskExpectation::*;
         let payload = self.payload()?;
         let blob = payload.blob(id)?;
         let host = &self.content.host;
-        let installer = vault::ContentInstaller {
+        let installer = ContentInstaller {
             writer,
             path: &blob.path,
             content: &blob.content,
@@ -143,7 +156,12 @@ impl<H: Host> PreparedSlot<H> {
                 Replica => installer.write_replica().await,
             }
         };
-        host.run_stage(&blob.transfer, "write", apply, |written| *written)
-            .await
+        host.run_stage(
+            &blob.transfer,
+            "write",
+            payload.reservation.pin()?.scope(apply),
+            |written| *written,
+        )
+        .await
     }
 }

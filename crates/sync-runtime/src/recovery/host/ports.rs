@@ -1,7 +1,7 @@
 #![allow(async_fn_in_trait)]
 use super::*;
-use crate::vault::{Publish, StagedWrite};
 use sync_content::ports::Stages;
+use sync_vault_io::staging::{BufferedWrite, StagedWrite};
 pub trait WriteGuard<E> {
     /// Revalidate the attachment and rules immediately before each mutation.
     /// A failed replay leaves the journal available to the next attachment.
@@ -25,7 +25,7 @@ pub trait JournalIo<E, B>: WriteGuard<E> {
 }
 
 pub trait FileIo:
-    crate::vault::VaultContent + Stages<Self::Error> + WriteGuard<Self::Error>
+    sync_vault_io::VaultContent + Stages<Self::Error> + WriteGuard<Self::Error>
 {
     /// The files at `paths` changed while recovery read or wrote them.
     fn changed(&self, paths: Vec<String>) -> Self::Error;
@@ -46,10 +46,12 @@ pub trait FileIo:
     where
         Self: Sized,
     {
-        Ok(Buffered {
-            host: self,
-            path,
+        Ok(BufferedWrite {
             content,
+            create: async move |bytes: &'a Self::Bytes, operation: &str| {
+                self.write_if_absent(path, bytes, operation).await
+            },
+            overwrite: async move |bytes: &'a Self::Bytes| self.write(path, bytes).await,
         })
     }
     /// Creates `path` only if nothing exists there, staged under `operation`.
@@ -61,6 +63,28 @@ pub trait FileIo:
     ) -> Result<bool, Self::Error>;
     /// Whether `write_if_absent` is atomic.
     fn creates_atomically(&self) -> bool;
+    /// Move the old file into private storage, compare the captured bytes,
+    /// and publish only into a vacant path. False means the race is resolved
+    /// without installing. Errors leave the operation available to recovery.
+    async fn replace_attachment(
+        &self,
+        _operation: &str,
+        _path: &str,
+        _expected_hash: &str,
+        _target_hash: &str,
+        _content: &blob::VerifiedContent<Self::Bytes>,
+        _reservation: &Self::Reservation,
+    ) -> Result<bool, Self::Error> {
+        Err(Self::invalid("Attachment replacement is unavailable"))
+    }
+    /// Release a captured original only after the whole batch commits.
+    async fn finish_replacement(
+        &self,
+        _operation: &str,
+        _limit: Option<u32>,
+    ) -> Result<(), Self::Error> {
+        Err(Self::invalid("Attachment recovery is unavailable"))
+    }
     async fn replace_if_unchanged(
         &self,
         path: &str,
@@ -74,28 +98,6 @@ pub trait FileIo:
     fn conflict(&self, event: &Conflict<'_>) -> Result<(), Self::Error>;
     fn uuid(&self) -> Result<String, Self::Error>;
     fn now(&self) -> f64;
-}
-
-struct Buffered<'a, H: FileIo> {
-    host: &'a H,
-    path: &'a str,
-    content: &'a blob::VerifiedContent<H::Bytes>,
-}
-
-impl<H: FileIo> StagedWrite for Buffered<'_, H> {
-    type Error = H::Error;
-    async fn publish(self, mode: Publish<'_>) -> Result<bool, H::Error> {
-        let bytes = self.content.bytes();
-        match mode {
-            Publish::Create(operation) => {
-                self.host.write_if_absent(self.path, bytes, operation).await
-            }
-            Publish::Overwrite => {
-                self.host.write(self.path, bytes).await?;
-                Ok(true)
-            }
-        }
-    }
 }
 
 pub trait BlobIo: Hash + WriteGuard<Self::Error> {

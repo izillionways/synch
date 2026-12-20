@@ -1,7 +1,13 @@
 //! A single native vault session drives the same application runtime as Wasm.
+mod blocks;
 mod content;
+#[cfg(synch_fixed_e2e)]
+pub(crate) mod fixed_e2e;
 mod lifecycle;
 mod local;
+mod manifest;
+#[cfg(test)]
+mod metrics_tests;
 mod pull;
 mod push;
 mod recovery;
@@ -13,11 +19,11 @@ use crate::{
 use futures_util::future::{AbortHandle, Abortable};
 use recovery::RecoverySource;
 use std::{cell::RefCell, ops::Deref, rc::Rc};
+use sync_resources::memory::{AdmissionMetrics, ByteBudget};
 use sync_runtime::{
     SyncRuntime,
     application::{self, LiveSession, activity},
     crypto::Cipher,
-    memory::ByteBudget,
     operations::{self, FileOperation, FileSelection},
     scheduler::{self, connection},
 };
@@ -44,17 +50,40 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 async fn blocking_read<T: Send + 'static>(
     work: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    let (reader, job) = start_read(work);
+    let result = job.await.map_err(|e| Error::Local(e.to_string()))?;
+    drop(reader);
+    result
+}
+
+async fn blocking_read_held<T: Send + 'static>(
+    tasks: &LocalTasks<Error>,
+    hold: sync_resources::memory::Hold,
+    work: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (reader, job) = start_read(work);
+    let result = hold
+        .until(job, |job| tasks.spawn(job))
+        .await
+        .map_err(|e| Error::Local(e.to_string()))?;
+    drop(reader);
+    result
+}
+
+fn start_read<T: Send + 'static>(
+    work: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T> + Send + 'static,
+) -> (std::sync::Arc<()>, tokio::task::JoinHandle<Result<T>>) {
     let reader = std::sync::Arc::new(());
     let active = std::sync::Arc::downgrade(&reader);
-    blocking(move || {
+    let job = tokio::task::spawn_blocking(move || {
         work(&|| {
             if active.strong_count() == 0 {
                 return Err(Error::closed());
             }
             Ok(())
         })
-    })
-    .await
+    });
+    (reader, job)
 }
 
 #[cfg(test)]
@@ -122,12 +151,24 @@ impl Deref for Run {
     }
 }
 impl Run {
+    /// Opt in once per shared budget, immediately before the measured work.
+    pub fn enable_admission_metrics(&self) {
+        self.live.budget.enable_metrics();
+    }
+
+    pub fn admission_metrics(&self) -> Option<AdmissionMetrics> {
+        self.live.budget.metrics()
+    }
+
     pub async fn open(
         store: Store,
         access: Access,
         key: Zeroizing<Vec<u8>>,
         tasks: LocalTasks<Error>,
     ) -> Result<Self> {
+        #[cfg(synch_fixed_e2e)]
+        return fixed_e2e::open(store, access, key, tasks).await;
+        #[cfg(not(synch_fixed_e2e))]
         Self::open_with_options(store, access, key, tasks, Default::default(), None).await
     }
 
@@ -139,9 +180,33 @@ impl Run {
         file_rules: sync_runtime::rules::FileRules,
         observer: Option<Rc<dyn SessionObserver>>,
     ) -> Result<Self> {
+        Self::open_with_budget(
+            store,
+            access,
+            key,
+            tasks,
+            file_rules,
+            observer,
+            ByteBudget::new(None, invalid)?,
+        )
+        .await
+    }
+
+    /// Borrow the caller's admission queue and limits. All other resources,
+    /// including cancellation and keys, belong to this session.
+    pub async fn open_with_budget(
+        store: Store,
+        access: Access,
+        key: Zeroizing<Vec<u8>>,
+        tasks: LocalTasks<Error>,
+        file_rules: sync_runtime::rules::FileRules,
+        observer: Option<Rc<dyn SessionObserver>>,
+        budget: ByteBudget<Vec<u8>, Error>,
+    ) -> Result<Self> {
         if key.len() != 32 {
             return Err(invalid("Invalid vault key"));
         }
+        let live = LiveSession::open(budget, tasks.clone())?;
         let mut vault = store.vault()?;
         std::sync::Arc::make_mut(&mut vault.rules).file_rules = file_rules;
         vault.recover_writes()?;
@@ -151,13 +216,13 @@ impl Run {
             engine: Default::default(),
             vault,
             store: store.clone(),
-            access: Rc::new(access),
+            access: Rc::new(access.with_tasks(tasks.clone())),
             cipher: Rc::new(Cipher::new(
                 MappedCrypto(|e| Error::Local(e.to_string())),
                 key,
             )),
             selection,
-            live: LiveSession::open(ByteBudget::new(None, invalid)?, tasks.clone())?,
+            live,
             tasks,
             terminal: Default::default(),
             last_error: Default::default(),
@@ -189,7 +254,7 @@ impl Run {
 }
 impl activity::Host<Store> for Run {
     type Error = Error;
-    async fn counts(&self, s: &Store) -> Result<sync_runtime::store::Progress> {
+    async fn counts(&self, s: &Store) -> Result<sync_vault_store::Progress> {
         Ok(s.progress()?.0)
     }
     fn publish(&self, snapshot: activity::Snapshot) -> Result<()> {

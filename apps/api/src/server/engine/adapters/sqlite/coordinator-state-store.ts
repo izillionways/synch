@@ -3,7 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import * as doSchema from "../../../db/do";
 import type { SyncPauseState } from "../../domain/vault-health/state";
 import type { VaultStateLimits } from "../../domain/vault-health/state";
-import type { CoordinatorStorageHandle } from "./storage-handle";
+import { runChanges, type CoordinatorStorageHandle } from "./storage-handle";
 
 export class CoordinatorStateStore {
 	constructor(private readonly handle: CoordinatorStorageHandle) {}
@@ -55,7 +55,6 @@ export class CoordinatorStateStore {
 				vaultId,
 				currentCursor: 0,
 				storageLimitBytes: initialLimits.storageLimitBytes,
-				maxFileSizeBytes: initialLimits.maxFileSizeBytes,
 				versionHistoryRetentionDays: initialLimits.versionHistoryRetentionDays,
 			})
 			.run();
@@ -122,13 +121,11 @@ export class CoordinatorStateStore {
 		const row = this.handle
 			.exec<{
 				storage_limit_bytes: number;
-				max_file_size_bytes: number;
 				version_history_retention_days: number;
 			}>(
 				`
 				SELECT
 					storage_limit_bytes,
-					max_file_size_bytes,
 					version_history_retention_days
 				FROM coordinator_state
 				WHERE id = 1
@@ -140,7 +137,6 @@ export class CoordinatorStateStore {
 		}
 		return {
 			storageLimitBytes: Number(row.storage_limit_bytes),
-			maxFileSizeBytes: Number(row.max_file_size_bytes),
 			versionHistoryRetentionDays: Number(row.version_history_retention_days),
 		};
 	}
@@ -159,19 +155,26 @@ export class CoordinatorStateStore {
 			UPDATE coordinator_state
 			SET
 				storage_limit_bytes = ?,
-				max_file_size_bytes = ?,
 				version_history_retention_days = ?
 			WHERE id = 1
 			`,
 			limits.storageLimitBytes,
-			limits.maxFileSizeBytes,
 			limits.versionHistoryRetentionDays,
 		);
 		return true;
 	}
 
-	readVersionHistoryRetentionDays(): number {
-		return this.readVaultLimits().versionHistoryRetentionDays;
+	readSessionState() {
+		const { coordinatorState: state } = doSchema;
+		return this.handle.db.select({
+			vaultId: state.vaultId,
+			syncPausedAt: state.syncPausedAt,
+			syncPauseReason: state.syncPauseReason,
+			storageUsedBytes: state.storageUsedBytes,
+			storageLimitBytes: state.storageLimitBytes,
+			currentCursor: state.currentCursor,
+			versionHistoryRetentionDays: state.versionHistoryRetentionDays,
+		}).from(state).where(eq(state.id, 1)).get() ?? null;
 	}
 
 	readStorageUsedBytes(): number {
@@ -187,26 +190,27 @@ export class CoordinatorStateStore {
 		this.handle.db
 			.update(doSchema.coordinatorState)
 			.set({
+				usageEpoch: sql`${doSchema.coordinatorState.usageEpoch} + 1`,
 				storageUsedBytes: sql`max(0, ${doSchema.coordinatorState.storageUsedBytes} + ${delta})`,
 			})
 			.where(eq(doSchema.coordinatorState.id, 1))
 			.run();
 	}
-	pauseSync(now: number, reason: string): void {
+	pauseSync(now: number, reason: string, replaceReason = false): void {
 		this.handle.db
 			.update(doSchema.coordinatorState)
 			.set({
 				syncPausedAt: sql`coalesce(${doSchema.coordinatorState.syncPausedAt}, ${now})`,
-				syncPauseReason: sql`coalesce(${doSchema.coordinatorState.syncPauseReason}, ${reason})`,
+				syncPauseReason: replaceReason ? reason : sql`coalesce(${doSchema.coordinatorState.syncPauseReason}, ${reason})`,
 			})
 			.where(eq(doSchema.coordinatorState.id, 1))
 			.run();
 	}
 	saveCommit(cursor: number, now: number): void {
-		this.handle.db
+		const update = this.handle.db
 			.update(doSchema.coordinatorState)
 			.set({ currentCursor: cursor, lastCommitAt: now })
-			.where(eq(doSchema.coordinatorState.id, 1))
-			.run();
+			.where(eq(doSchema.coordinatorState.id, 1));
+		if (runChanges(this.handle, update) !== 1) throw new Error("Could not persist commit cursor");
 	}
 }

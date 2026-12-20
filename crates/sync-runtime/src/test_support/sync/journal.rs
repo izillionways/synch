@@ -1,12 +1,12 @@
 //! Paired devices keep encrypted intents across pulls. The runtime decides
 //! how to install and replay them against the same files and entry tables.
 use super::*;
-use crate::vault::VaultContent;
 use crate::{
     crypto::Cipher,
     recovery::{PathKind, host},
     test_support::TestCrypto,
 };
+use sync_vault_io::VaultContent;
 
 pub(crate) struct JournalContext<'a> {
     disk: &'a Disk,
@@ -188,7 +188,7 @@ impl host::FileIo for encrypted::Host<JournalContext<'_>> {
         // Recovery moves a partial file to a visible conflict copy. Only
         // ordinary pull moves require suppression on both paths.
         assert!(!self.exists(to).await?);
-        crate::vault::rename(&self.context.disk.writer, from, to).await
+        sync_vault_io::rename(&self.context.disk.writer, from, to).await
     }
     async fn discard_staged(&self, operation: &str) -> Result<()> {
         if self.context.disk.staged_copy.borrow().as_deref() == Some(operation) {
@@ -252,7 +252,7 @@ impl host::Host for encrypted::Host<JournalContext<'_>> {
             .is_some_and(|s| s.excluded_by_device || !s.accept_remote)
             || self.context.disk.hidden(path).await?)
     }
-    async fn local_at(&self, path: &str) -> Result<Option<crate::mutation::Row>> {
+    async fn local_at(&self, path: &str) -> Result<Option<sync_vault_store::Row>> {
         store::local_at(self.context.disk.tables(), path).await
     }
     async fn query<Q: read::Read>(&self, q: Q) -> Result<Q::Output> {

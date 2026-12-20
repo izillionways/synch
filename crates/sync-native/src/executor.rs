@@ -31,6 +31,20 @@ impl Executor {
 }
 
 impl<E> LocalTasks<E> {
+    /// The sender can cross threads, while the ledger stays local. Drop it
+    /// after the final byte owner, including on cancellation and panic.
+    pub(crate) fn hold_until_drop(
+        &self,
+        hold: sync_resources::memory::Hold,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let (signal, finished) = tokio::sync::oneshot::channel();
+        self.spawn(async move {
+            let _ = finished.await;
+            drop(hold);
+        });
+        signal
+    }
+
     pub fn spawn(&self, task: impl Future<Output = ()> + 'static) {
         self.spawner
             .spawn_local(task)
@@ -48,7 +62,7 @@ impl<E: Clone + 'static> sync_platform::Executor for LocalTasks<E> {
     }
 }
 
-impl<E: Clone + 'static> sync_content::transfer::Host for LocalTasks<E> {
+impl<E: Clone + 'static> sync_resources::transfer::Host for LocalTasks<E> {
     type Error = E;
     type Log = ();
     fn closed(&self) -> E {
@@ -68,7 +82,7 @@ impl<E: Clone + 'static> sync_content::transfer::Host for LocalTasks<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sync_runtime::transfer::Driver;
+    use sync_resources::transfer::Driver;
 
     #[test]
     fn native_executor_drives_detached_transfers_through_shutdown() {

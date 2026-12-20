@@ -1,21 +1,11 @@
 use super::*;
 
-async fn blocked(a: &Device) -> String {
-    a.live.limit.set(Some(1));
-    a.edit(PATH, "waiting").await;
-    a.push().await.unwrap();
-    let id = a.entry_id(PATH).await;
-    assert_eq!(a.disk().state(&id)["dirty"]["status"], "blocked");
-    id
-}
-
 #[test]
-fn manual_sync_joins_initialization_and_waits_for_the_unblocked_upload() {
+fn manual_sync_joins_initialization_and_waits_for_the_pending_upload() {
     async {
         let (a, b) = pair();
-        blocked(&a).await;
+        a.edit(PATH, "waiting").await;
         a.live.events.take();
-        a.live.limit.set(None);
         a.live.deferred.set(true);
         a.live.initializing.close();
         let mut start = Box::pin(a.engine.start(&a));
@@ -31,92 +21,6 @@ fn manual_sync_joins_initialization_and_waits_for_the_unblocked_upload() {
         assert!(a.vault.mutations().await.unwrap().is_empty());
         b.pull(PullMode::Scheduled).await.unwrap();
         assert_eq!(b.disk().text(PATH).as_deref(), Some("waiting"));
-    }
-    .now_or_never()
-    .unwrap()
-}
-
-#[test]
-fn reconnect_keeps_an_unblock_saved_by_the_previous_socket() {
-    for policy in [false, true] {
-        async {
-            let (a, b) = pair();
-            let id = blocked(&a).await;
-            if policy {
-                a.engine.start(&a).await.unwrap();
-                a.finish_connection().await.unwrap();
-                assert_eq!(a.disk().state(&id)["dirty"]["status"], "blocked");
-            }
-            a.live.limit.set(None);
-            a.live.unblock.close();
-            let mut update = Box::pin(async {
-                if policy {
-                    a.engine.apply_policy(&a).await.unwrap();
-                } else {
-                    a.engine.start(&a).await.unwrap();
-                }
-            });
-            assert!(update.as_mut().now_or_never().is_none());
-            assert_eq!(a.vault.mutations().await.unwrap().len(), 1);
-            let old = a.engine.links.session().unwrap();
-            a.engine
-                .links
-                .disconnected(&a.engine.core.scheduler, &a)
-                .unwrap();
-            let mut resume = Box::pin(a.engine.resume(&a));
-            let pending = resume
-                .as_mut()
-                .now_or_never()
-                .transpose()
-                .unwrap()
-                .is_none();
-            a.live.unblock.open();
-            update.await;
-            if pending {
-                resume.await.unwrap();
-            }
-            a.finish_connection().await.unwrap();
-            a.engine.resume(&a).await.unwrap();
-            assert_eq!(old.closed.get(), 1);
-            assert_eq!(a.live.opens.get(), 2);
-            assert_eq!(a.remote.uploads.get(), 1);
-            assert_eq!(
-                a.live
-                    .events
-                    .borrow()
-                    .iter()
-                    .filter(|e| *e == "unblocked")
-                    .count(),
-                1
-            );
-            assert!(a.vault.mutations().await.unwrap().is_empty());
-            b.pull(PullMode::Scheduled).await.unwrap();
-            assert_eq!(b.disk().text(PATH).as_deref(), Some("waiting"));
-        }
-        .now_or_never()
-        .unwrap()
-    }
-}
-
-#[test]
-fn failed_initialization_closes_the_socket_then_retries_only_the_unblocked_push() {
-    async {
-        let (a, _) = pair();
-        blocked(&a).await;
-        a.live.limit.set(None);
-        a.live.fail_unblock.set(true);
-        a.engine.start(&a).await.unwrap();
-        assert_eq!(a.live.errors.take(), ["unblock failed"]);
-        assert_eq!(
-            a.live.last_socket.borrow().as_ref().unwrap().closed.get(),
-            1
-        );
-        assert!(a.engine.links.session().is_none());
-        a.fire_reconnect().await;
-        assert_eq!(a.live.opens.get(), 2);
-        assert_eq!(a.remote.uploads.get(), 1);
-        assert!(!a.live.events.borrow().iter().any(|e| e == "pull"));
-        assert!(a.vault.mutations().await.unwrap().is_empty());
     }
     .now_or_never()
     .unwrap()
@@ -575,8 +479,11 @@ fn live_upload_yields_to_pull_or_stop_and_resumes_without_losing_files() {
             a.engine.core.scheduler.notify_local(&a).unwrap();
             let mut push = Box::pin(a.engine.core.scheduler.flush_and_wait(&a));
             assert!(push.as_mut().now_or_never().is_none());
-            let started = a.upload_reads.get();
+            // A single file can finish encryption while the first PUTs are held.
+            // A pull drains only those already sent.
+            let started = a.remote.uploads.get() - usize::from(!stop);
             assert_eq!(started, 12);
+            assert_eq!(a.upload_reads.get(), started + 1);
             if stop {
                 a.engine.stop(&a, false).unwrap();
                 a.remote.upload_gate.open();
@@ -666,31 +573,70 @@ fn older_targeted_snapshot_stops_the_session_without_losing_the_rejected_edit() 
 // Recreate a pending restore against the tombstone, retaining its entry ID.
 async fn queue_restore(device: &Device, owner: &str, path: &str) {
     use crate::{local::events::Events, mutation};
-    let base: mutation::Row =
+    let base: sync_vault_store::Row =
         serde_json::from_value(device.disk().state(owner)["remote"].clone()).unwrap();
     assert!(base.deleted);
     device.disk().put(path, "owner");
-    let edit = mutation::prepare(
-        &device.disk(),
-        owner,
-        path,
-        Some(&base),
-        mutation::Edit::Upsert {
+    let edit = mutation::EditIntent {
+        entry_id: owner,
+        remote_path: path,
+        base: Some(&base),
+        edit: mutation::Edit::Upsert {
             local_path: path,
             hash: &disk::hash(b"owner"),
             previous: None,
             stat: None,
         },
-        None,
-    )
+    }
+    .prepare(&device.disk(), None)
     .await
     .unwrap();
-    let update = mutation::Update::from(edit);
+    let update = sync_vault_store::Update::from(edit);
     device
         .disk()
-        .commit(Op::reconcile([&update]))
+        .commit(crate::mutation::reconcile([update]))
         .await
         .unwrap();
+}
+
+#[test]
+fn replaying_an_authenticated_legacy_tombstone_preserves_a_pending_config_restore() {
+    use crate::mutation::Writer;
+    crate::test_support::run_ready(async {
+        let (a, b) = pair();
+        let path = ".obsidian/app.json";
+        for device in [&a, &b] {
+            device.select(selection::DeviceRules::WithConfig);
+        }
+        a.publish(path, "previous").await;
+        b.pull(PullMode::Scheduled).await.unwrap();
+        let id = b.entry_id(path).await;
+        let old_blob = a.remote.entries.borrow()[&id].blob_id.clone().unwrap();
+        a.remove(path).await;
+        a.push().await.unwrap();
+
+        // Old senders authenticated a blob ID even for deletions. The local
+        // tombstone does not retain it as a reusable content reference.
+        let mut deletion = a.remote.entries.borrow()[&id].clone();
+        deletion.blob_id = Some(old_blob);
+        deletion.encrypted_metadata = a
+            .disk()
+            .encrypt(path, None, deletion.context())
+            .await
+            .unwrap();
+        a.remote.entries.borrow_mut().insert(id.clone(), deletion);
+        b.pull(PullMode::Scheduled).await.unwrap();
+        assert!(b.disk().state(&id)["remote"]["blobId"].is_null());
+        queue_restore(&b, &id, path).await;
+        let pending = b.disk().state(&id)["dirty"].clone();
+        assert!(!pending.is_null());
+        b.vault.cursor.set(1);
+        b.pull(PullMode::Scheduled).await.unwrap();
+        assert_eq!(b.cursor(), 2);
+        assert_eq!(b.disk().state(&id)["dirty"], pending);
+        assert_eq!(b.disk().text(path).as_deref(), Some("owner"));
+        assert_eq!(b.push().await.unwrap().mutations_pushed, 1);
+    });
 }
 
 #[test]
@@ -776,36 +722,6 @@ fn stale_delete_waits_for_the_new_path_owner_to_publish() {
 }
 
 #[test]
-fn failed_unblock_notification_still_uploads_released_files_once() {
-    for live in [false, true] {
-        crate::test_support::run_ready(async {
-            let (a, b) = pair();
-            blocked(&a).await;
-            assert_eq!(a.live.notices.get(), 1);
-            if live {
-                a.start_connected().await.unwrap();
-            }
-            assert_eq!(a.live.notices.get(), 1);
-            a.live.limit.set(None);
-            a.live.fail_notice.set(true);
-            if live {
-                a.engine.apply_policy(&a).await.unwrap();
-            } else {
-                a.engine.start(&a).await.unwrap();
-                a.fire_reconnect().await;
-            }
-            assert_eq!(a.live.errors.take(), ["notification failed"]);
-            assert_eq!(a.remote.uploads.get(), 1);
-            assert!(a.vault.mutations().await.unwrap().is_empty());
-            a.engine.apply_policy(&a).await.unwrap();
-            assert_eq!(a.live.notices.get(), 2);
-            b.pull(PullMode::Scheduled).await.unwrap();
-            assert_eq!(b.disk().text(PATH).as_deref(), Some("waiting"));
-        });
-    }
-}
-
-#[test]
 fn resume_from_connecting_joins_the_pending_handshake() {
     async {
         let a = Rc::new(pair().0);
@@ -820,23 +736,48 @@ fn resume_from_connecting_joins_the_pending_handshake() {
 }
 
 #[test]
-fn live_limit_change_releases_the_same_mutation_before_deferred_upload() {
-    async {
-        let (a, _) = pair();
-        let id = blocked(&a).await;
-        let original = a.disk().state(&id)["dirty"]["mutationId"].clone();
-        a.live.deferred.set(true);
-        a.start_connected().await.unwrap();
-        a.live.notices.set(0);
-        a.live.limit.set(Some(1_000_000));
-        a.engine.apply_policy(&a).await.unwrap();
-        assert_eq!(a.live.notices.get(), 1);
-        assert_eq!(a.remote.uploads.get(), 0);
-        let pending = a.vault.mutations().await.unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].mutation_id, original);
-        assert_ne!(a.disk().state(&id)["dirty"]["status"], "blocked");
+fn scheduler_wakes_a_push_when_all_readers_wait_for_an_unrelated_lease() {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    use sync_resources::memory::Reservation as _;
+
+    for stop in [false, true] {
+        crate::test_support::run_ready(async {
+            let (a, _) = pair();
+            a.start_connected().await.unwrap();
+            a.edit(PATH, "pending").await;
+            let budget = a.disk().budget();
+            let other = budget.exclusive().await.unwrap();
+            a.live.events.take();
+            let scheduler = &a.engine.core.scheduler;
+            scheduler.notify_local(&a).unwrap();
+            // Only poll the drain when it has actually been woken.
+            let mut pushes = FuturesUnordered::new();
+            pushes.push(scheduler.flush_and_wait(&a));
+            assert!(pushes.next().now_or_never().is_none());
+            // Consume the self-wake from inserting the preparation future.
+            assert!(pushes.next().now_or_never().is_none());
+            assert_eq!(budget.pending(), 1);
+            assert_eq!(a.live.events.take(), ["push"]);
+            if stop {
+                a.engine.stop(&a, false).unwrap();
+                pushes.next().await.unwrap().unwrap();
+                assert_eq!(budget.pending(), 0);
+                assert_eq!(a.upload_reads.get(), 0);
+                other.release();
+                a.sync().await.unwrap();
+            } else {
+                let mut pull = Box::pin(scheduler.request_pull(&a));
+                assert!(pull.as_mut().now_or_never().is_none());
+                assert!(pushes.next().now_or_never().is_none());
+                assert!(a.live.events.borrow().iter().any(|event| event == "pull"));
+                assert_eq!(a.upload_reads.get(), 0);
+                other.release();
+                futures_util::future::try_join(async { pushes.next().await.unwrap() }, pull)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(a.remote.uploads.get(), 1);
+            assert!(a.vault.mutations().await.unwrap().is_empty());
+        });
     }
-    .now_or_never()
-    .unwrap()
 }

@@ -1,3 +1,4 @@
+import { benchmarkSelection } from "./selection";
 import { createSyncAccess, type SyncRequestDeps } from "@synch/sync-transport/access";
 import * as runtime from "@synch/sync-runtime";
 import * as testing from "@synch/sync-runtime/testing";
@@ -5,7 +6,7 @@ import type { SyncEngine as SyncRuntime, SyncEngineDeps } from "@synch/sync-runt
 import { createTestSyncStore, listEntries, replaceDirtyEntry } from "@synch/sync-runtime/testing";
 import type { TestVault } from "@synch/sync-testkit/account";
 import { createTransport } from "@synch/sync-testkit/transport";
-import { SharedBandwidth } from "./bandwidth";
+import { isContentTransfer, SharedBandwidth } from "./bandwidth";
 import { FilesystemVault } from "./vault";
 import { SyncMetrics } from "./metrics";
 import { directScenario, type Scenario } from "./profiles";
@@ -56,7 +57,7 @@ export class Device {
   private bandwidth: SharedBandwidth | undefined;
   private profile: Scenario = directScenario;
   cursor = 0;
-  policy: { storageLimitBytes: number; maxFileSizeBytes: number } | undefined;
+  policy: { storageLimitBytes: number } | undefined;
   downloadRequests = 0;
   downloadedBytes = 0;
   pageRequests = 0;
@@ -74,14 +75,14 @@ export class Device {
       }
     },
     received: text => {
-      const message = JSON.parse(text) as { type: string; policy: { storageLimitBytes: number; maxFileSizeBytes: number }; cursor?: number; targetCursor?: number; results?: { status: string; entryId: string }[] };
-      if (message.type === "hello_ack") this.policy = message.policy;
+      const message = JSON.parse(text) as { type: string; policy: { storageLimitBytes: number }; cursor?: number; targetCursor?: number; results?: { status: string; entryId: string }[] };
+      if (message.type === "hello_ack") this.policy = { storageLimitBytes: message.policy.storageLimitBytes };
       if (typeof message.cursor === "number") this.cursor = Math.max(this.cursor, message.cursor);
       if (typeof message.targetCursor === "number") this.cursor = Math.max(this.cursor, message.targetCursor);
       if (this.measuring && message.type === "commit_mutations_committed" && message.results?.some((r: { status: string }) => r.status === "accepted")) this.metrics.commitAcknowledged(message.results.some(r => r.status === "accepted" && this.noteIds.has(r.entryId)));
     },
     beforeRequest: input => {
-      if (!this.measuring || !input.url.includes("/blobs/")) return;
+      if (!this.measuring || !isContentTransfer(input)) return;
       if (input.method === "PUT" && input.body instanceof ArrayBuffer) {
         this.metrics.uploadStarted(input.body.byteLength);
         const attachment = this.profile.fixture === "mixed" && input.body.byteLength >= 8 * 1024 ** 2;
@@ -91,7 +92,7 @@ export class Device {
       return delay(this.profile.downloadDelayMs);
     },
     response: (input, status, bytes) => {
-      if (!this.measuring || !input.url.includes("/blobs/")) return;
+      if (!this.measuring || !isContentTransfer(input)) return;
       if (input.method !== "PUT") this.downloadedBytes += bytes.byteLength;
       if (status >= 200 && status < 300 && input.method === "PUT" && this.profile.fixture === "mixed" && input.body instanceof ArrayBuffer && input.body.byteLength >= 8 * 1024 ** 2) this.metrics.attachmentUploadCompleted();
     },
@@ -105,30 +106,28 @@ export class Device {
       getSyncToken: () => remote.token(this.localId),
       invalidateSyncToken() {},
       httpClient: { request: async input => {
-        const shaped = this.measuring && input.url.includes("/blobs/") ? this.bandwidth : undefined;
+        const shaped = this.measuring && isContentTransfer(input) ? this.bandwidth : undefined;
         if (input.method === "PUT" && input.body instanceof ArrayBuffer) await shaped?.transfer(input.body.byteLength);
         const response = await this.transport.httpClient.request(input);
         if (input.method !== "PUT" && response.arrayBuffer) await shaped?.transfer(response.arrayBuffer.byteLength);
         return response;
       } },
     };
+    let protocol: "unknown" | "v2" | "v3" = "unknown";
     this.runtime = createRuntime({
+      readDeployment: async () => protocol,
+      async confirmDeployment(_base, observed) {
+        if (protocol !== "v3") protocol = observed;
+        return protocol;
+      },
+      clientInfo: { type: "obsidian-plugin", version: "0.8.0" },
       vaultAdapter: this.vault, vaultConfigSource: { listFiles: () => Promise.resolve([]) }, changeSource: { start() {} },
       // Older comparison targets construct their own authorized HTTP client.
       ...requests,
       ...createSyncAccess(requests),
       createWebSocket: (url, protocols) => this.transport.createWebSocket(url, protocols),
       getRemoteVaultKey: () => key, getConfigDir: () => ".obsidian",
-      // Use the same selection for both checkouts, even when product defaults change.
-      getSyncFileRules: () => ({
-        includeImages: true, includeAudio: true, includeVideos: true, includePdf: true,
-        includeOtherFiles: true, excludedFolders: [], includedHiddenFolders: [],
-      }),
-      getVaultConfigSyncRules: () => ({
-        enabled: false, mainSettings: true, appearance: true, themesAndSnippets: true,
-        hotkeys: true, corePluginList: true, corePluginData: true, communityPluginList: false,
-        communityPluginFiles: false, communityPluginData: false,
-      }),
+      ...benchmarkSelection,
       shouldDeferSyncWork: () => this.deferred, hasActiveRemoteVaultSession: () => true, isOffline: () => false,
       diagnostics: {
         record: event => { if (this.measuring && event.type === "file_sync_completed") this.metrics.fileCompleted(event.path); },
@@ -173,10 +172,10 @@ export class Device {
   async measure(profile: Scenario) {
     this.profile = profile;
     this.bandwidth = profile.bandwidth ? new SharedBandwidth(profile.bandwidth) : undefined;
+    this.metrics.startTransfer(this.runtime);
     this.measuring = true;
-    this.metrics.start();
     try { await this.sync(); }
-    finally { this.metrics.stop(); this.measuring = false; }
+    finally { this.measuring = false; this.metrics.stop(); }
     const scan = this.scan.snapshot();
     return { ...this.metrics.snapshot(),
       scanPeakRssBytes: scan.peakSampledRssBytes, scanPeakArrayBuffersBytes: scan.peakArrayBuffersBytes,

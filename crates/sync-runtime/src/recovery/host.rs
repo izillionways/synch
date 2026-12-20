@@ -2,8 +2,9 @@
 //! choose what to do. This module reads and writes the journal, the vault and
 //! the store to carry them out. File bytes stay in host buffers.
 
-use crate::vault::VaultContent;
-use sync_content::{memory::Reservation, ports::Hash};
+use sync_content::ports::Hash;
+use sync_resources::memory::Reservation;
+use sync_vault_io::VaultContent;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -11,15 +12,15 @@ use sync_platform::{Bytes, Crypto};
 
 use super::{
     CopyIo, Destination, DownloadIo, Install, JournalWrite, MergeIo, PathKind, Repair, install,
-    interrupted, replay_download, replay_merge, save_copy,
+    replay_download, replay_merge, save_copy,
 };
 use crate::{
     Operation, blob, crypto,
     mutation::Metadata,
-    mutation::{Context, Row, Update, Writer},
+    mutation::{Context, Writer},
     rules::{self, LocalTime},
-    store::{Mutation, Op, RemoteRow, read},
 };
+use sync_vault_store::{Mutation, Op, RemoteRow, Row, Update, read};
 
 mod copy;
 mod install;
@@ -95,6 +96,10 @@ pub struct DownloadIntent {
     pub remote_updated_at: f64,
     pub journal_id: String,
     pub created_at: f64,
+    /// Host-managed captures have no blob or journal ciphertext. After the
+    /// host restores interrupted moves, replay may only reconcile metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_hash: Option<String>,
     pub source: Option<Blob>,
     pub target: Blob,
     pub pending_mutation_id: Option<String>,
@@ -156,6 +161,7 @@ pub struct MergeIntent {
 
 fn remote(row: &Row) -> RemoteRow {
     RemoteRow {
+        v3: None,
         entry_id: row.entry_id.clone(),
         path: row.path.clone(),
         revision: row.revision.unwrap_or_default(),

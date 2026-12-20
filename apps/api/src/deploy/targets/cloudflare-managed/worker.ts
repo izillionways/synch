@@ -10,8 +10,11 @@ import { createQueueConsumer, type QueueMessage } from "./queue";
 import { runScheduledTasks } from "./scheduled";
 
 export class SyncCoordinator extends CloudflareSyncCoordinator {
-	constructor(ctx: DurableObjectState, env: Env) {
-		super(ctx, env, (db) => ({ policyReader: managedPolicy(db, readPolarProductIdsByPlanId(env)) }));
+	constructor(ctx: DurableObjectState, env: ManagedEnv) {
+		super(ctx, env, (db) => ({
+			databaseLimitBytes: 10_000_000_000,
+			policyReader: managedPolicy(db, readPolarProductIdsByPlanId(env)),
+		}));
 	}
 }
 
@@ -47,4 +50,4 @@ export default {
 	async scheduled(controller, env) {
 		await runScheduledTasks(env, controller.cron, controller.scheduledTime);
 	},
-} satisfies ExportedHandler<Env, QueueMessage>;
+} satisfies ExportedHandler<ManagedEnv, QueueMessage>;

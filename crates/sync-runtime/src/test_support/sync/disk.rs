@@ -1,9 +1,10 @@
 //! Exercise the real pull executor and store transactions with in-memory files.
 use super::*;
 use crate::recovery::host;
-use crate::store::fixture::{Memory, apply, ask};
+use crate::test_support::Memory;
 use sha2::{Digest, Sha256};
 use std::rc::Rc;
+use sync_vault_store::fixture::{apply, ask};
 
 pub(crate) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -79,7 +80,7 @@ pub(crate) struct Disk {
     // A staged conflict file survives restart. In-memory pull staging does not.
     pub staged_copy: RefCell<Option<String>>,
     pub cannot_compare: Rc<Cell<bool>>,
-    pub writer: crate::test_support::writer::MemoryWriter,
+    pub writer: sync_vault_io::test_support::MemoryWriter,
     pub changed_paths: RefCell<Vec<String>>,
     pub hidden: HashSet<String>,
     pub spellings: Rc<roundtrip::aliases::Spellings>,
@@ -400,7 +401,7 @@ impl crate::local::Paths for &Disk {
     async fn same(&self, a: &str, b: &str) -> Result<bool> {
         Ok(self.spellings.same(a, b))
     }
-    async fn decrypt(&self, p: &crate::mutation::Pending) -> Result<String> {
+    async fn decrypt(&self, p: &sync_vault_store::Pending) -> Result<String> {
         if let Some(i) = &self.identity {
             return i
                 .cipher
@@ -416,7 +417,7 @@ impl crate::local::Paths for &Disk {
     }
 }
 impl crate::local::events::Events for &Disk {
-    async fn local_at(&self, path: &str) -> Result<Option<crate::mutation::Row>> {
+    async fn local_at(&self, path: &str) -> Result<Option<sync_vault_store::Row>> {
         store::local_at(self.tables(), path).await
     }
     async fn query<Q: read::Read>(&self, q: Q) -> Result<Q::Output> {

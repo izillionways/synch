@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, readFile, readdir, writeFile, rename } from "node:fs/promises";
 import { availableParallelism, cpus, platform, arch, release, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { selfHostTarget } from "@synch/sync-testkit/server";
 import { selectScenarios, smokeIds, type Client, type Runtime } from "./profiles";
 import { runSample } from "./runner";
 import { renderReport, successful, type Report } from "./report";
@@ -22,15 +24,20 @@ interface BenchmarkOptions {
 export function options(args: string[], compare = false): BenchmarkOptions {
   if (args[0] === "--") args = args.slice(1);
   const { values } = parseArgs({ args, options: {
-    runtime: { type: "string" }, server: { type: "string" }, client: { type: "string" }, suite: { type: "string", default: "smoke" },
+    runtime: { type: "string" }, server: { type: "string" }, client: { type: "string" }, suite: { type: "string" },
     scenario: { type: "string" }, iterations: { type: "string", default: compare ? "3" : "1" }, warmup: { type: "string", default: "0" },
     output: { type: "string", default: resolve(root, "benchmark-results", compare ? "comparison.json" : "run.json") },
     ...(compare ? { base: { type: "string" as const, default: "origin/main" }, candidate: { type: "string" as const, default: "working-tree" } } : {}),
   } });
   if (values.runtime && values.server && values.runtime !== values.server) throw new Error("--runtime and --server disagree");
-  const runtime = values.server ?? values.runtime ?? "node";
-  if (runtime !== "node" && runtime !== "cloudflare") throw new Error(`Unknown server: ${runtime}`);
-  const scenarios = selectScenarios(values.suite, values.scenario);
+  const server = values.server ?? values.runtime ?? "self-host";
+  const runtime = server === "node" || server === "bun" ? "self-host" : server;
+  if (runtime !== "self-host" && runtime !== "cloudflare") throw new Error(`Unknown server: ${runtime}`);
+  const scenarios = selectScenarios(values.suite ?? "smoke", values.scenario);
+  if (values.suite && values.scenario && (values.suite === "reconcile" || values.suite === "reconcile-tuning") !== (scenarios[0].operation === "reconcile")) {
+    throw new Error("Cannot mix reconcile and transfer scenarios");
+  }
+  if (runtime !== "self-host" && scenarios.some(s => s.operation === "reconcile")) throw new Error("Reconcile runs locally with Node/Wasm");
   const supportsNative = scenarios.every(s => smokeIds.includes(s.id));
   const selected = values.client ?? (supportsNative ? "all" : "node-wasm");
   if (selected !== "all" && selected !== "node-wasm" && selected !== "rust-native") throw new Error(`Unknown client: ${selected}`);
@@ -67,17 +74,25 @@ export async function sourceIdentity(checkout: string): Promise<Report["source"]
 }
 export async function createReport(config: BenchmarkOptions, checkout = root, source?: Report["source"]): Promise<Report> {
   const version = async (packagePath: string) => (JSON.parse(await readFile(join(checkout, packagePath, "package.json"), "utf8")) as { version: string }).version;
+  const local = config.groups.every(g => g.scenario.operation === "reconcile");
   const hasNative = config.groups.some(g => g.client === "rust-native");
   return {
     schemaVersion: 1, kind: "run", runtime: config.runtime, definition: await definitionFingerprint(checkout),
     source: {
       ...(source ?? await sourceIdentity(checkout)),
-      ...(hasNative ? { cargoLockfile: sha(await readFile(join(checkout, "Cargo.lock"))) } : {}),
+      ...(!local && config.runtime === "self-host" ? {
+        server: selfHostTarget(checkout).runtime,
+      } : {}),
+      ...(hasNative || local ? { cargoLockfile: sha(await readFile(join(checkout, "Cargo.lock"))) } : {}),
     },
     environment: {
       ...(hasNative ? { rustc: execFileSync("rustc", ["--version"], { cwd: checkout, encoding: "utf8" }).trim(), nativeProfile: "release" } : {}),
-      node: process.version, platform: platform(), arch: arch(), osRelease: release(), cpu: cpus()[0]?.model ?? "unknown", parallelism: availableParallelism(), vault: "filesystem", hashBackend: "client-selected", nativeFileAccess: "available", cache: "OS-uncontrolled", rssSampleIntervalMs: 20, wrangler: await version("apps/api/node_modules/wrangler"), serverTsx: await version("apps/api/node_modules/tsx"), config: sha(await readFile(join(checkout, "apps/api/wrangler.jsonc"))) },
-    options: { iterations: config.iterations, warmup: config.warmup, isolation: "fresh-process/prepared-session" },
+      node: process.version, platform: platform(), arch: arch(), osRelease: release(), cpu: cpus()[0]?.model ?? "unknown", parallelism: availableParallelism(), vault: "filesystem", hashBackend: "client-selected", nativeFileAccess: "available", cache: "OS-uncontrolled", rssSampleIntervalMs: 20,
+      ...(local ? { store: "memory" } : config.runtime === "cloudflare"
+        ? { wrangler: await version("apps/api/node_modules/wrangler"), config: sha(await readFile(join(checkout, "apps/api/wrangler.jsonc"))) }
+        : { bun: execFileSync("bun", ["--version"], { encoding: "utf8" }).trim() }),
+    },
+    options: { iterations: config.iterations, warmup: config.warmup, isolation: local ? "fresh-process/local-store" : "fresh-process/prepared-session" },
     scenarios: config.groups.map(group => ({ ...group, samples: [] })),
   };
 }
@@ -114,8 +129,11 @@ export async function runReport(report: Report, output: string, template?: strin
   }
 }
 export function nativeBuildArgs(checkout: string) {
-  return ["build", "--release", "--locked", "--target-dir", join(checkout, "target"),
+  const args = ["--release", "--locked", "--target-dir", join(checkout, "target"),
     "-p", "sync-native", "--example", "sync-benchmark-worker"];
+  if (existsSync(join(checkout, "crates/sync-vault-store/Cargo.toml"))) return ["build", ...args];
+  // Select the old import only for the worker. Both checkouts must hash the same definition.
+  return ["rustc", ...args, "--", "--check-cfg=cfg(synch_legacy_store)", "--cfg=synch_legacy_store"];
 }
 
 async function main() {

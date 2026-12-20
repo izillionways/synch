@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    local::{Paths, Spellings},
-    mutation::Row,
-};
+use crate::local::{Paths, Spellings};
+use sync_vault_store::Row;
 
 // Preserve listing order when stale spellings are removed and reinserted.
 #[derive(Default)]
@@ -40,7 +38,7 @@ impl Files {
         }
         Ok(())
     }
-    fn remove(&mut self, path: &str) -> bool {
+    pub(super) fn remove(&mut self, path: &str) -> bool {
         if let Some(i) = self.indices.remove(path) {
             self.order[i] = None;
             true

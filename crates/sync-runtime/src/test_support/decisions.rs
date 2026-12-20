@@ -1,6 +1,7 @@
-use crate::{checkpoint, merge_text3};
+use crate::checkpoint;
 use serde::Deserialize;
 use serde_json::Value;
+use sync_merge::MergeStrategy;
 
 const VECTORS: &str =
     include_str!("../../../../packages/sync-runtime/tests/fixtures/decisions.json");
@@ -39,10 +40,19 @@ fn shared_merge_vectors() {
     let cases: Cases = serde_json::from_str(VECTORS).unwrap();
     for case in cases.merges {
         let expected = match case.expected {
-            Expected::Clean { text } => Some(text),
+            Expected::Clean { text } => Some(text.into_bytes()),
             Expected::Conflict => None,
         };
-        assert_eq!(merge_text3(&case.base, &case.local, &case.remote), expected);
+        assert_eq!(
+            MergeStrategy::Text
+                .merge(
+                    case.base.as_bytes(),
+                    case.local.as_bytes(),
+                    case.remote.as_bytes()
+                )
+                .ok(),
+            expected
+        );
     }
 }
 
@@ -74,6 +84,11 @@ fn every_short_ack_trace_advances_only_over_a_contiguous_prefix() {
                 checkpoint.acknowledge(base - 1 + slot as u64);
                 if slot >= 2 {
                     seen[slot - 2] = true;
+                }
+                // Each prefix occurs in every possible continuation. Check it
+                // only on the trace whose remaining base-six digits are zero.
+                if digits != 0 {
+                    continue;
                 }
                 let prefix = seen.iter().take_while(|&&ack| ack).count() as u64;
                 let highest = seen

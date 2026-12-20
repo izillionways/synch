@@ -6,6 +6,7 @@ mod merge;
 use super::*;
 use crate::recovery::{EntryState, ReplayOutcome};
 use std::cell::RefCell;
+use sync_vault_store::StateRow;
 
 #[cfg(test)]
 pub(super) use merge::merge_io;
@@ -20,46 +21,63 @@ impl<H: Host> Files<'_, H> {
             .host
             .query(read::state(stored.intent.entry_id().into()))
             .await?;
+        if state.as_ref().is_some_and(StateRow::has_v3) {
+            return Err(H::invalid("Cannot replay a legacy journal over v3 state"));
+        }
         let entries = state.map(EntryState::from).unwrap_or_default();
         let files = Files {
             host: self.host,
             reservation: self.reservation.clone(),
         };
-        match stored.intent {
-            Intent::Download(intent) => {
-                download::run(files, entries, intent, stored.source, stored.target).await
-            }
-            Intent::Merge(intent) => merge::run(files, entries, intent).await,
-        }
+        self.reservation
+            .pin()?
+            .scope(async {
+                match stored.intent {
+                    Intent::Download(intent) => {
+                        download::run(files, entries, intent, stored.source, stored.target).await
+                    }
+                    Intent::Merge(intent) => merge::run(files, entries, intent).await,
+                }
+            })
+            .await
     }
 }
 
-async fn verified<H: BlobIo>(
-    host: &H,
-    ciphertext: &H::Bytes,
+/// A journal can carry its own ciphertext or refer to an encrypted cache
+/// entry. Neither source is trusted until the envelope and digest match.
+async fn read_verified<H: Host>(
+    files: &Files<'_, H>,
     blob_id: &str,
     hash: &str,
-    error: &str,
+    load: impl AsyncFnOnce(&str) -> Result<H::Bytes, H::Error>,
+    mismatch: &str,
 ) -> Result<H::Bytes, H::Error> {
-    let content = blob::decrypt(host.cipher(), ciphertext, blob_id, Some(hash), H::invalid).await?;
-    let (_, verified) = content
-        .verify(|bytes| host.hash(bytes), || H::invalid(error))
-        .await?;
-    Ok(verified.into_bytes())
+    let reader = blob::ContentReader {
+        host: files.host,
+        hold: files.reservation.pin()?,
+        cipher: H::cipher,
+        invalid: H::invalid,
+    };
+    let request = blob::ReadRequest {
+        reference: sync_content::ContentRef::WholeV2(blob_id),
+        expected_hash: Some(hash),
+        retain_ciphertext: drop,
+    };
+    let result = reader.read(request, load, || H::invalid(mismatch)).await?;
+    Ok(result.content.into_bytes())
 }
 
-/// Staged ciphertext from a journal, authenticated and verified.
-async fn read_staged<H: BlobIo>(
-    host: &H,
-    ciphertext: &H::Bytes,
+async fn read_staged<H: Host>(
+    files: &Files<'_, H>,
+    ciphertext: H::Bytes,
     blob_id: &str,
     hash: &str,
 ) -> Result<H::Bytes, H::Error> {
-    verified(
-        host,
-        ciphertext,
+    read_verified(
+        files,
         blob_id,
         hash,
+        async move |_| Ok(ciphertext),
         "Interrupted write has an invalid content hash.",
     )
     .await
@@ -144,7 +162,7 @@ where
         {
             return Err(H::invalid("Invalid sync update"));
         }
-        writer.run(Op::reconcile([&change])).await
+        writer.run(crate::mutation::reconcile([change])).await
     }
     async fn installed(&self, path: &str) -> Result<(), H::Error> {
         self.files

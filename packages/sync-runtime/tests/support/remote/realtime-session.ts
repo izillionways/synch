@@ -12,7 +12,6 @@ export function testSession(overrides: Partial<SyncRealtimeSession> = {}): SyncR
     serverCursor: 0,
     storageUsedBytes: 0,
     storageLimitBytes: 100_000_000,
-    maxFileSizeBytes: 3_000_000,
     watchStorageStatus() {},
     unwatchStorageStatus() {},
     watchPresence() {},
@@ -79,8 +78,9 @@ function scriptedTransport(peer: SyncRealtimeSession): SocketIO {
       };
       switch (frame.type) {
         case "hello": return deliver("hello_ack", {
+          apiVersion: "2026.12.13",
           cursor: peer.serverCursor, presenceSupported: peer.presenceSupported ?? true,
-          policy: { storageLimitBytes: peer.storageLimitBytes, maxFileSizeBytes: peer.maxFileSizeBytes },
+          policy: { storageLimitBytes: peer.storageLimitBytes },
           storageStatus: { storageUsedBytes: peer.storageUsedBytes, storageLimitBytes: peer.storageLimitBytes },
         });
         case "watch_storage_status": return peer.watchStorageStatus();

@@ -2,7 +2,7 @@
 //! errors where a waiting worker needs a completed worker to release memory.
 use super::*;
 use crate::test_support::run_ready;
-use sync_content::memory::Reservation as _;
+use sync_resources::memory::Reservation as _;
 
 fn limited(bytes: f64) -> Device {
     Device::with_budget("limited", &Rc::new(Remote::default()), Some(bytes))
@@ -183,9 +183,6 @@ fn recovery_waits_for_exclusive_memory_before_loading_the_journal_once() {
     run_ready(async {
         let a = limited(1024.);
         let body = "a".repeat(5 * 1024 * 1024);
-        a.live
-            .limit
-            .set(Some(crate::crypto::encrypted_blob_size(body.len()) as u64));
         a.edit("picture.bin", &body).await;
         assert_eq!(a.push().await.unwrap().mutations_pushed, 1);
         let b = Device::with_budget("receiver", &a.remote, Some(1024.));
@@ -308,4 +305,82 @@ fn canceling_a_waiting_upload_preserves_the_mutation_without_reading_the_file() 
         assert_eq!(a.disk().state(&id)["dirty"], pending);
         held.release();
     })
+}
+
+#[test]
+fn queued_ciphertext_consumes_budget_until_dispatch_or_interruption() {
+    for capacity in [12, 13] {
+        run_ready(async {
+            let working = crate::blob::WholeV2Sizes::for_upload(crate::blob::LogicalBytes(64.))
+                .upload_working_bytes()
+                .0;
+            // With twelve active PUTs the next reader either waits for memory
+            // or holds ciphertext. Neither case may start a new read after yield.
+            let a = limited(capacity as f64 * working);
+            for i in 0..26 {
+                a.edit(&format!("{i:02}.md"), &"x".repeat(64)).await;
+            }
+            a.remote.upload_gate.close();
+            let mut push = Box::pin(a.push());
+            assert!(push.as_mut().now_or_never().is_none());
+            assert_eq!(a.remote.uploads.get(), 12);
+            assert_eq!(a.upload_reads.get(), capacity);
+            assert_eq!(a.disk().budget().pending(), 13 - capacity);
+            assert!(a.disk().budget().request(1.).now_or_never().is_none());
+            a.reading.close();
+            a.interrupted.set(true);
+            a.remote.upload_gate.open();
+            let result = push
+                .now_or_never()
+                .expect("interruption must discard the queued file without starting a new read")
+                .unwrap();
+            assert_eq!(a.upload_reads.get(), capacity);
+            a.reading.open();
+            assert!(result.has_more);
+            assert_eq!(result.mutations_pushed, 12);
+            assert_eq!(a.remote.uploads.get(), 12);
+            assert_released(&a);
+            a.interrupted.set(false);
+            assert_eq!(a.push().await.unwrap().mutations_pushed, 14);
+            assert_eq!(a.remote.uploads.get(), 26);
+            assert_released(&a);
+        });
+    }
+}
+
+#[test]
+fn interruption_cancels_exclusive_upload_waiting_behind_another_owner() {
+    run_ready(async {
+        let working = crate::blob::WholeV2Sizes::for_upload(crate::blob::LogicalBytes(64.))
+            .upload_working_bytes()
+            .0;
+        let a = limited(12. * working + 1.);
+        for i in 0..12 {
+            a.edit(&format!("{i:02}.md"), &"x".repeat(64)).await;
+        }
+        a.edit("large.md", &"x".repeat(4096)).await;
+        let budget = a.disk().budget();
+        let other = budget.request(1.).await.unwrap();
+        a.remote.upload_gate.close();
+        let mut push = Box::pin(a.push());
+        assert!(push.as_mut().now_or_never().is_none());
+        // The oversized file may precede some notes in store order.
+        let started = a.remote.uploads.get();
+        assert!(started <= 12);
+        assert!(budget.pending() > 0);
+        a.interrupted.set(true);
+        a.remote.upload_gate.open();
+        let result = push
+            .now_or_never()
+            .expect("must not wait for the unrelated lease")
+            .unwrap();
+        assert_eq!(result.mutations_pushed, started);
+        assert!(result.has_more);
+        assert_eq!(budget.pending(), 0);
+        assert_eq!(a.upload_reads.get(), started);
+        other.release();
+        assert_released(&a);
+        a.interrupted.set(false);
+        assert_eq!(a.push().await.unwrap().mutations_pushed, 13 - started);
+    });
 }

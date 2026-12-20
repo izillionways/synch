@@ -39,7 +39,7 @@ export class SocketConnectionService {
 
 	/**
 	 * Completes an accepted socket while it is registered with the gateway.
-	 * Both the Durable Object and Node upgrade paths must call this so the
+	 * Both the Durable Object and Bun upgrade paths must call this so the
 	 * health summary observes the new connection.
 	 */
 	async completeSocketOpen(): Promise<void> {
@@ -60,6 +60,7 @@ export class SocketConnectionService {
 		const claims = await this.syncTokenService.verifySyncToken(token, vaultId);
 		await this.vaultInitializer.ensureVaultState(claims.vaultId);
 		const session = {
+			helloPending: true,
 			...(claims.accessVersion === undefined
 				? {}
 				: { accessVersion: claims.accessVersion }),

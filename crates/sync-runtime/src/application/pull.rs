@@ -10,14 +10,19 @@ use crate::{
     operations::FileOperation,
     pull::{self, *},
     scheduler::connection::{Host as Connection, Socket},
-    store::{self, read},
 };
+use sync_vault_store::{self as store, read};
 
 pub trait PullStore: SessionStore {
     async fn markers(&self) -> Result<Vec<Marker>, Self::Error>;
     async fn lookup(&self, ids: &[String]) -> Result<Vec<Option<Marker>>, Self::Error>;
 
     async fn save(&self, files: &[Marker]) -> Result<(), Self::Error>;
+    /// Save only the marker. V3 verifies the installed path against its
+    /// base before a move, including when v2 installed the source.
+    async fn save_selection(&self, files: &[Marker]) -> Result<(), Self::Error> {
+        self.save(files).await
+    }
     async fn remove(&self, ids: &[String]) -> Result<(), Self::Error>;
 }
 
@@ -89,6 +94,7 @@ pub trait PullPlatform: Sized {
     type Run: SessionFiles<Store = Self::Store> + Connection<Error = Self::Error>;
     type Content: payload::Host<Error = Self::Error>;
     type Target: Apply<Error = Self::Error, Content = Self::Content>;
+    fn socket(&self) -> &<Self::Run as Connection>::Socket;
     fn options(&self) -> Options;
     async fn authorize(&self) -> Result<String, Self::Error>;
     async fn list(&self, request: &Request) -> Result<Page, Self::Error>;
@@ -187,7 +193,7 @@ impl<P: PullPlatform> Lookup for PullWorkspace<P> {
     }
 }
 impl<P: PullPlatform> QueryStore for PullWorkspace<P> {
-    async fn local_at(&self, path: &str) -> Result<Option<crate::mutation::Row>, P::Error> {
+    async fn local_at(&self, path: &str) -> Result<Option<store::Row>, P::Error> {
         store::local_at(self.files.store.tables(), path)
             .await
             .map_err(Into::into)
@@ -226,6 +232,8 @@ impl<P: PullPlatform> ContentSource for PullWorkspace<P> {
 }
 impl<P: PullPlatform> Listing for PullWorkspace<P> {
     async fn authorize(&self) -> Result<(), P::Error> {
+        // Recovery may have suspended while the original session closed.
+        self.io.socket().negotiated()?;
         self.content.authorize(self.io.authorize().await?)
     }
     async fn list(&self, request: &Request) -> Result<Page, P::Error> {

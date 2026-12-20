@@ -1,11 +1,17 @@
 export type Client = "node-wasm" | "rust-native";
 export const smokeIds = ["pull-notes-no-delay", "push-mixed-no-delay"];
-export type Runtime = "node" | "cloudflare";
+export type Runtime = "self-host" | "cloudflare";
+export const reconcileIds = [
+  "initial-notes-1k", "initial-notes-10k", "initial-notes-50k",
+  "initial-attachments", "initial-mixed", "reopen-unchanged-10k",
+] as const;
+export type ScanWidths = { hash: number; metadata: number };
 export type Scenario = {
+  widths?: ScanWidths;
   id: string;
   version: 1;
-  fixture: "bulk" | "notes" | "mixed" | "large" | "large-batch";
-  operation: "pull" | "incremental" | "push";
+  fixture: typeof reconcileIds[number] | "bulk" | "notes" | "mixed" | "large" | "large-batch";
+  operation: "reconcile" | "pull" | "incremental" | "push";
   bandwidth?: import("./bandwidth").BandwidthStep[];
   pageDelayMs: number;
   downloadDelayMs: number;
@@ -43,13 +49,28 @@ export function isMemoryScenario(s: Scenario) {
   return s.fixture === "large" || s.fixture === "large-batch";
 }
 
+const reconcileScenarios: Scenario[] = reconcileIds.map(id => ({
+  ...direct, id, fixture: id, operation: "reconcile",
+}));
+
+// Vary one concurrency limit at a time on the same 10k-file fixture.
+export const tuningScenarios: Scenario[] = [
+  ...[4, 8, 16, 32, 64].map(hash => ({ hash, metadata: 8 })),
+  ...[1, 2, 4, 16, 32].map(metadata => ({ hash: 8, metadata })),
+].map(widths => ({
+  ...direct, id: `tune-10k-h${widths.hash}-m${widths.metadata}`, fixture: "initial-notes-10k",
+  operation: "reconcile", widths,
+}));
+
 export function selectScenarios(suite: string, id?: string) {
-  if (suite !== "smoke" && suite !== "quick" && suite !== "full" && suite !== "bandwidth" && suite !== "memory") throw new Error(`Unknown suite: ${suite}`);
+  if (suite !== "reconcile-tuning" && suite !== "reconcile" && suite !== "smoke" && suite !== "quick" && suite !== "full" && suite !== "bandwidth" && suite !== "memory") throw new Error(`Unknown suite: ${suite}`);
   if (id) {
-    const selected = scenarios.find(s => s.id === id);
+    const selected = scenarios.find(s => s.id === id) ?? reconcileScenarios.find(s => s.id === id) ?? tuningScenarios.find(s => s.id === id);
     if (!selected) throw new Error(`Unknown scenario: ${id}`);
     return [selected];
   }
+  if (suite === "reconcile-tuning") return tuningScenarios;
+  if (suite === "reconcile") return reconcileScenarios;
   if (suite === "smoke") return scenarios.filter(s => smokeIds.includes(s.id));
   if (suite === "memory") return scenarios.filter(isMemoryScenario);
   return scenarios.filter(s => !isMemoryScenario(s)).filter(s => suite === "full" || (suite === "bandwidth" ? !!s.bandwidth : s.fixture !== "bulk" && !s.bandwidth));

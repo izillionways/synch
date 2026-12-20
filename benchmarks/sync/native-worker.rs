@@ -1,7 +1,7 @@
 #![recursion_limit = "256"]
 
 //! One release-mode native client per sample. The parent owns fixtures and verification.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -18,14 +18,28 @@ use sync_native::{
     session::{Run, SessionObserver},
     store::Store,
 };
+// Comparisons use this same worker on revisions predating the store crate.
+#[cfg(synch_legacy_store)]
+use sync_runtime::store as sync_vault_store;
 use sync_runtime::{
-    FileStatus,
-    operations::queue_scan,
-    realtime::Policy,
+    FileStatus, memory::AdmissionMetrics, operations::queue_scan, realtime::Policy,
     rules::FileRules,
-    store::{self, Lookup, Op, Tables},
 };
+use sync_vault_store::{self as store, Lookup, Op, Tables};
 use zeroize::Zeroizing;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Metrics {
+    total_ms: f64,
+    scan_ms: f64,
+    files_applied: usize,
+    first_note_applied_ms: Option<f64>,
+    first_commit_ack_ms: Option<f64>,
+    first_note_commit_ack_ms: Option<f64>,
+    #[serde(flatten)]
+    admission: AdmissionMetrics,
+}
 
 #[derive(Default)]
 struct Observations {
@@ -175,6 +189,7 @@ impl Device {
     }
     async fn measure(&self) -> Result<Value> {
         let o = &self.observations;
+        self.run.enable_admission_metrics();
         let start = Instant::now();
         o.started.set(Some(start));
         if !self.run.engine.transfer_now(&self.run).await? {
@@ -184,11 +199,19 @@ impl Device {
         let cursor = self.cursor()?;
         let total = millis(start);
         o.started.set(None);
-        Ok(json!({"cursor":cursor, "metrics":{
-            "totalMs":total, "scanMs":self.scan_ms, "filesApplied":o.files.borrow().len(),
-            "firstNoteAppliedMs":o.first_note.get(), "firstCommitAckMs":o.first_ack.get(),
-            "firstNoteCommitAckMs":o.first_note_ack.get()
-        }}))
+        let metrics = Metrics {
+            total_ms: total,
+            scan_ms: self.scan_ms,
+            files_applied: o.files.borrow().len(),
+            first_note_applied_ms: o.first_note.get(),
+            first_commit_ack_ms: o.first_ack.get(),
+            first_note_commit_ack_ms: o.first_note_ack.get(),
+            admission: self
+                .run
+                .admission_metrics()
+                .ok_or_else(|| invalid("Missing admission metrics"))?,
+        };
+        Ok(json!({"cursor": cursor, "metrics": metrics}))
     }
 }
 
@@ -207,7 +230,8 @@ async fn handle(
     {
         let data = AppData::at(&directory.with_file_name("native-state"))?;
         let (replica, store) = data.connect(&directory, &base_url, &vault_id)?;
-        let access = Access::new(base_url, vault_id, replica.id().to_string(), token)?;
+        let access = Access::new(base_url, vault_id, replica.id().to_string(), token)?
+            .with_cli_version(env!("CARGO_PKG_VERSION"));
         let observations = Rc::new(Observations::default());
         let rules = FileRules {
             include_other_files: true,

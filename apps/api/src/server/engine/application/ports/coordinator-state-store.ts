@@ -9,10 +9,16 @@ export interface CoordinatorStateStore {
 	vaultStateExistsFor(vaultId: string): boolean;
 	readVaultLimits(): VaultStateLimits;
 	applyVaultPolicy(vaultId: string, limits: VaultStateLimits): boolean;
-	readVersionHistoryRetentionDays(): number;
+	readSessionState(): (VaultStateLimits & {
+		vaultId: string;
+		syncPausedAt: number | null;
+		storageUsedBytes: number;
+		syncPauseReason: string | null;
+		currentCursor: number;
+	}) | null;
 	recordGcCompleted(now: number): void;
 	readStorageUsedBytes(): number;
 	adjustStorageUsedBytes(delta: number): void;
-	pauseSync(now: number, reason: string): void;
+	pauseSync(now: number, reason: string, replaceReason?: boolean): void;
 	saveCommit(cursor: number, now: number): void;
 }

@@ -1,6 +1,7 @@
 use crate::Operation;
 use serde::{Deserialize, Serialize};
 use sync_content::{ContentIdentity, MissingContent, blob::StoredBytes};
+use sync_vault_store::{ContentFields, PendingRow, RevisionSnapshot, Row, StateRow};
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -20,7 +21,7 @@ impl State {
     pub(super) fn stored_bytes(&self) -> Result<Option<StoredBytes>, String> {
         self.blob_size
             .map(|size| {
-                if !crate::is_safe_size(size) {
+                if !sync_platform::is_safe_size(size) {
                     return Err(format!(
                         "Entry state {} has an invalid blob size.",
                         self.entry_id
@@ -68,6 +69,19 @@ impl Entry {
     }
     pub fn key(&self) -> String {
         format!("{}:{}", self.id(), self.state.revision)
+    }
+    pub(super) fn snapshot(&self) -> RevisionSnapshot<'_> {
+        RevisionSnapshot::new(
+            self.id(),
+            self.state.revision,
+            Some(&self.metadata.path),
+            self.state.deleted,
+            ContentFields {
+                v3: None,
+                blob_id: self.state.blob_id.as_deref(),
+                hash: self.metadata.hash.as_deref(),
+            },
+        )
     }
     pub fn revision_content(&self) -> Result<RevisionContent<'_>, String> {
         let s = &self.state;
@@ -131,7 +145,7 @@ pub struct Marker {
     pub path: String,
     pub revision: u64,
 }
-pub use crate::mutation::Row;
+
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Pending {
@@ -143,8 +157,8 @@ pub struct Pending {
     pub blob_id: Option<String>,
     pub encrypted_metadata: String,
 }
-impl From<crate::store::PendingRow> for Pending {
-    fn from(p: crate::store::PendingRow) -> Self {
+impl From<PendingRow> for Pending {
+    fn from(p: PendingRow) -> Self {
         Self {
             created_at: Some(p.created_at),
             entry_id: p.entry_id,
@@ -179,8 +193,8 @@ pub struct StoredEntry {
     pub base: Base,
     pub dirty: Option<Pending>,
 }
-impl From<crate::store::StateRow> for StoredEntry {
-    fn from(s: crate::store::StateRow) -> Self {
+impl From<StateRow> for StoredEntry {
+    fn from(s: StateRow) -> Self {
         Self {
             remote: s.remote.map(Into::into),
             local: s.local,
@@ -205,11 +219,12 @@ pub(super) enum Move {
     Rename,
     Alias,
 }
-/// A pending mutation and its merge decision belong to the same incoming entry.
+/// Resolve the pending mutation and the installation policy for one entry.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Resolution {
     pub pending: Option<String>,
     pub merge: Option<super::Merge>,
+    pub capture: bool,
 }
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
@@ -249,6 +264,8 @@ pub use crate::Progress;
 pub struct Options {
     pub read_only: bool,
     pub atomic_writes: bool,
+    /// The host can capture an existing attachment before publishing without clobbering.
+    pub capture_replacements: bool,
     pub selection: bool,
     pub check_exclusions: bool,
     pub concurrency: usize,
@@ -266,6 +283,7 @@ impl Options {
             read_only: false,
             selection: false,
             atomic_writes,
+            capture_replacements: false,
             check_exclusions,
             concurrency: crate::host_count(concurrency, 10, 1),
             window_size: crate::host_count(window, 100, 100),

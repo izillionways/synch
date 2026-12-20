@@ -12,8 +12,8 @@ mod recovery;
 mod replica;
 mod roundtrip;
 mod workspace;
-use crate::store::{self, read};
 use disk::Disk;
+use sync_vault_store::{self as store, read};
 
 use crate::pull::*;
 use crate::test_support::{Gate, faults::Point};
@@ -238,6 +238,7 @@ fn options() -> Options {
     Options {
         read_only: false,
         atomic_writes: true,
+        capture_replacements: false,
         selection: true,
         check_exclusions: false,
         concurrency: 3,

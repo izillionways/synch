@@ -2,7 +2,7 @@ import { createTestSyncStore } from "../memory/in-memory-sync-store";
 import { testPlatform, testSessionRuntime } from "../platform";
 import { createSyncEngine } from "@synch/sync-runtime/testing";
 import type { SyncStore } from "@synch/sync-runtime/store";
-import { expect, onTestFinished } from "vitest";
+import { expect, onTestFinished } from "bun:test";
 import { SyncRealtimeClient } from "../../../src/transport/realtime/client";
 import type { SyncRealtimeCallbacks } from "./session-contracts";
 import type { SyncRealtimeClientOptions, SyncSocket, SyncSocketEvents } from "../../../src/transport/realtime/protocol";
@@ -53,7 +53,7 @@ export async function openRealtimeSession(
       requestId: hello.requestId,
       cursor: 0,
       reauthenticateAfterMs: input.reauthenticateAfterMs,
-      policy: { storageLimitBytes: 100_000_000, maxFileSizeBytes: 3_000_000 },
+      policy: { storageLimitBytes: 100_000_000 },
       presenceSupported: true,
       storageStatus: {
         storageUsedBytes: 24_300_000,
@@ -156,7 +156,7 @@ export async function wireRuntime(store: SyncStore, overrides: Parameters<typeof
       socket.onSend = frame => {
         if (frame.type === "hello") socket.emitMessage({
           type: "hello_ack", requestId: frame.requestId, cursor: frame.lastKnownCursor,
-          policy: { storageLimitBytes: 1000000, maxFileSizeBytes: 300000 },
+          policy: { storageLimitBytes: 1000000 },
           storageStatus: { storageUsedBytes: 0, storageLimitBytes: 1000000 },
           presenceSupported: true,
         });

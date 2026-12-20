@@ -23,6 +23,10 @@ synch --vault ~/Notes sync
 | `watch` | Synchronize until interrupted or stopped by a terminal sync error. |
 | `status` | Show the API server version, account, remote vault, cursor and pending changes. Older or unreachable servers show `unknown` for the version. Available while another process watches the vault. |
 
+The CLI sends its version in the WebSocket `hello` when syncing. If the server closes the connection with code `4406`, the command stops and asks you to update the CLI. This stops `watch` without reconnecting. The current CLI accepts older servers that omit `apiVersion` in `hello_ack`. Account commands and `status` do not require a sync version check.
+
+If you host your own server, use `synch status` to check its version. See the [server update guide](../../docs/server-upgrade.md) for Cloudflare and Docker instructions.
+
 ## Local storage
 
 The CLI and native apps use the same per-user Synch data directory.
@@ -43,9 +47,12 @@ The vault holds temporary files for atomic installation and interrupted merges. 
 
 ## Development
 
+Install [cargo-nextest](../../CONTRIBUTING.md#run-rust-tests) for the test suite.
+
 ```sh
 cargo run --locked -p synch-cli -- --help
-cargo test --locked -p synch-cli -p sync-native
+cargo nextest run --locked -p synch-cli -p sync-native
+cargo test --doc --locked -p synch-cli -p sync-native
 pnpm build:cli
 ```
 

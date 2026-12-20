@@ -1,14 +1,17 @@
 //! Execute the ordered effects while suppressing watcher events for this batch.
 //! Track the first possible mutation even when a later precondition fails.
 use super::{Apply, JournalPlan};
-use crate::pull::{Application, AppliedFiles, Check, Conflict, DiskExpectation, Row, Write, alias};
-use crate::store::{EntryRow, Invalid, Op, RemoteRow, Tables, query, read, run};
+use crate::pull::{Application, AppliedFiles, Check, Conflict, DiskExpectation, Write, alias};
+use crate::recovery::host::FileIo;
 use std::collections::HashMap;
+use sync_resources::memory::Reservation;
+use sync_vault_store::{EntryRow, Invalid, Op, RemoteRow, Row, Tables, query, read, run};
 
 /// Only a guaranteed no-op before the first mutation can be retried in this window.
 #[derive(Default)]
 pub(super) struct WriteProgress {
     pub(super) started: bool,
+    pub(super) captures: Vec<(String, String)>,
 }
 
 impl WriteProgress {
@@ -149,27 +152,40 @@ impl WriteProgress {
                     expected,
                     pending,
                     text,
+                    capture,
                     path,
                 } => {
+                    let operation = capture
+                        .then(|| io.recovery_host(check)?.uuid())
+                        .transpose()?;
                     let plan = JournalPlan {
                         entry_id,
                         expected_hash: expected.as_deref(),
                         pending_mutation_id: pending.as_deref(),
                         local_path: paths.get(entry_id.as_str()).map(String::as_str),
                         text: *text,
+                        capture_id: operation.as_deref(),
                     };
                     let installed = io.journal(plan, check).await;
                     self.conditional(io, path, installed)?;
+                    if let Some(operation) = operation {
+                        self.captures.push((entry_id.clone(), operation));
+                    }
                 }
                 Write::Replace {
                     entry_id,
                     local,
                     path,
                 } => {
-                    let installed = io
-                        .payload(entry_id)?
-                        .blob(entry_id)?
-                        .replace(&io.recovery_host(check)?, *local)
+                    let payload = io.payload(entry_id)?;
+                    let installed = payload
+                        .reservation
+                        .pin()?
+                        .scope(
+                            payload
+                                .blob(entry_id)?
+                                .replace(&io.recovery_host(check)?, *local),
+                        )
                         .await;
                     self.conditional(io, path, installed)?;
                 }
@@ -182,12 +198,17 @@ impl WriteProgress {
                 }
                 Write::Preserve { entry_id } => {
                     let payload = io.payload(entry_id)?;
-                    result.copies += u64::from(
-                        payload
-                            .blob(entry_id)?
-                            .preserve(&io.recovery_host(check)?, payload.reservation.clone())
-                            .await?,
-                    )
+                    result.copies +=
+                        u64::from(
+                            payload
+                                .reservation
+                                .pin()?
+                                .scope(payload.blob(entry_id)?.preserve(
+                                    &io.recovery_host(check)?,
+                                    payload.reservation.clone(),
+                                ))
+                                .await?,
+                        )
                 }
                 Write::CommitMerge { entry_id } => {
                     io.payload(entry_id)?
@@ -251,6 +272,7 @@ async fn upsert<S: Tables>(
     local_path: Option<String>,
 ) -> Result<(), S::Error> {
     let entry = EntryRow {
+        v3: None,
         entry_id: row.entry_id.clone(),
         path: row.path.clone(),
         revision: row

@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::fixture::apply;
+use sync_vault_store::fixture::apply;
 
 #[test]
 fn failed_install_preserves_pending_and_blocked_edits_until_retry() {
@@ -12,9 +12,7 @@ fn failed_install_preserves_pending_and_blocked_edits_until_retry() {
         if blocked {
             let mut dirty = v.disk.state("a")["dirty"].clone();
             dirty["status"] = json!("blocked");
-            dirty["blockedReason"] = json!("file_too_large");
-            dirty["blockedEncryptedSizeBytes"] = json!(2048);
-            dirty["blockedMaxFileSizeBytes"] = json!(1024);
+            dirty["blockedReason"] = json!("incompatible_path");
             apply(&v.disk.tables, json!({"markDirty":{"mutation":dirty}})).unwrap();
         }
         let before = v.disk.state("a");
@@ -322,4 +320,62 @@ fn an_edit_after_the_conflict_copy_survives_atomic_install_and_removal() {
             Some("second edit")
         );
     }
+}
+
+#[test]
+fn legacy_pull_does_not_touch_a_v3_file_and_push_keeps_legacy_pending_work() {
+    use crate::push::storage::Backend;
+    const ID: &str = "00000000-0000-4000-8000-00000000000b";
+    let disk = Disk::default();
+    let path = "a.md";
+    disk.seed(ID, path, 1, Some("base"));
+    disk.edit(ID, path, "local", 1);
+    let before = disk.state(ID);
+    let mut remote = before["remote"].clone();
+    remote["revision"] = json!(2);
+    remote["blobId"] = Value::Null;
+    remote["v3"] = json!({
+        "metadataKeyVersion": 2, "contentKeyVersion": 1, "length": 4,
+        "contentRef": {"rootKind":"block","rootId":"00000000-0000-4000-8000-00000000000c"}
+    });
+    apply(&disk.tables, json!({"applyRemote":remote})).unwrap();
+    let mixed = disk.state(ID);
+    assert_eq!(mixed["dirty"], before["dirty"]);
+    assert!(disk.pending_mutation(ID).now_or_never().unwrap().is_err());
+    assert!(
+        disk.pending_page(10, vec![])
+            .now_or_never()
+            .unwrap()
+            .is_err()
+    );
+    disk.staging.prepare(
+        &Download {
+            state: &state(ID, 3),
+            final_path: path,
+            hash: &hash(b"remote"),
+            existing: None,
+            cache_base: true,
+            content: Content::Download,
+        },
+        b"remote".to_vec(),
+    );
+    let app = Application::from_writes(
+        crate::coordinator::Resources {
+            entries: vec![ID.into()],
+            paths: vec![path.into()],
+        },
+        vec![],
+        vec![],
+        vec![Write::Install {
+            entry_id: ID.into(),
+            path: path.into(),
+            expected: DiskExpectation::Present(hash(b"local")),
+        }],
+        vec![],
+    );
+    let result = execute(&disk, &app, &|_| Ok(())).now_or_never().unwrap();
+    assert!(matches!(result, Err(ApplyFailure::BeforeWrite(ref e)) if e.contains("v3")));
+    assert_eq!(disk.text(path).as_deref(), Some("local"));
+    assert_eq!(disk.state(ID), mixed);
+    assert!(disk.gate.is_empty());
 }

@@ -2,9 +2,8 @@ use super::*;
 use crate::{
     Operation,
     local_fixture::{pending, row},
-    mutation::Dirty,
-    store::Plan,
 };
+use sync_vault_store::{Dirty, Plan};
 
 fn renamed(id: &str) -> Entry {
     Entry {
@@ -12,6 +11,7 @@ fn renamed(id: &str) -> Entry {
         local: Some(row(id, &format!("old-{id}.md"), None)),
         remote: Some(row(id, &format!("remote-{id}.md"), Some(2))),
         dirty: None,
+        base_is_v3: false,
         delete_path: None,
     }
 }
@@ -34,6 +34,7 @@ fn a_new_edit_joins_the_restored_owners_and_supersedes_its_cancellation() {
         dirty: Some(Dirty {
             pending: pending(Operation::Upsert, "sealed"),
             mutation_id: "fresh".into(),
+            base_v3: None,
             base_blob_id: Some("base".into()),
             base_hash: Some("hash".into()),
             created_at: 3.,

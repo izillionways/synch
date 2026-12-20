@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import { createVault, signUp } from "@synch/sync-testkit/account";
 import { startServer, testEmail, type TestServer } from "@synch/sync-testkit/server";
 import { Device } from "../harness/device";
@@ -15,6 +15,10 @@ const exec = promisify(execFile);
 let bin: string;
 
 beforeAll(async () => {
+  if (process.env.SYNC_E2E_CLI_BIN) {
+    bin = process.env.SYNC_E2E_CLI_BIN;
+    return;
+  }
   await exec("cargo", ["build", "--locked", "-p", "synch-cli"], { cwd: root });
   const { stdout } = await exec("cargo", ["metadata", "--no-deps", "--format-version", "1"], { cwd: root });
   const target = (JSON.parse(stdout) as { target_directory: string }).target_directory;
@@ -120,10 +124,30 @@ describe.each(testRuntimes())("Rust CLI with a Wasm peer (%s)", runtime => {
       await peer.sync();
       expect(await peer.vault.readText("local.md")).toBe("from Rust");
 
-      // Both sides edited the same binary offline. Preserve both versions on disk.
+      // Replacing a large original still needs a streaming comparison even
+      // when the incoming revision fits in a single block.
+      const large = "x".repeat(9 * 1024 ** 2);
+      await peer.write("shrinking.md", large);
+      await peer.sync();
+      await successful(["sync"]);
+      expect((await stat(path.join(vault, "shrinking.md"))).size).toBe(large.length);
+      await peer.write("shrinking.md", "one line\n");
+      await peer.sync();
+      await successful(["sync"]);
+      expect(await readFile(path.join(vault, "shrinking.md"), "utf8")).toBe("one line\n");
+
       await peer.write("conflict.png", new Uint8Array([1]));
       await peer.sync();
       await successful(["sync"]);
+      // A normal update of an existing binary must use the native capture
+      // path and leave no operation behind after the SQLite commit.
+      await peer.write("conflict.png", new Uint8Array([0, 255, 1]));
+      await peer.sync();
+      await successful(["sync"]);
+      expect([...await readFile(path.join(vault, "conflict.png"))]).toEqual([0, 255, 1]);
+      expect(await readdir(path.join(vault, ".synch", "replacements-v1", "cli"))).toEqual([]);
+
+      // Both sides edited the same binary offline. Preserve both versions on disk.
       await writeFile(path.join(vault, "conflict.png"), new Uint8Array([2]));
       await peer.write("conflict.png", new Uint8Array([3]));
       await peer.sync();

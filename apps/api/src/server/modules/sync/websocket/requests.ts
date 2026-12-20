@@ -1,19 +1,25 @@
 import { z } from "zod";
+import { CLIENT_KINDS, isStrictSemver } from "../../plugin-version";
+import { metadataEnvelope, MAX_COMMIT_MUTATIONS, type V3Mutation } from "../../../engine";
+import { v3MutationSchema } from "../v3/mutation";
+import { getObjectSchema, type PutBlockCommit } from "../v3/socket-files";
 import { trimmedUuid } from "../../../platform/uuid";
 
 const nonEmptyString = z.string().trim().min(1);
+
+const legacyMetadata = nonEmptyString.refine(value => metadataEnvelope(value) === "legacy");
 
 const nonNegativeInteger = z.number().int().min(0);
 const positiveInteger = z.number().int().positive();
 
 const commitMutationPayloadSchema = z
-	.object({
+	.strictObject({
 		mutationId: trimmedUuid,
 		entryId: trimmedUuid,
 		op: z.enum(["upsert", "delete"]),
 		baseRevision: nonNegativeInteger,
 		blobId: trimmedUuid.nullable(),
-		encryptedMetadata: nonEmptyString,
+		encryptedMetadata: legacyMetadata,
 	})
 	.superRefine((mutation, ctx) => {
 		if (mutation.op === "upsert" && mutation.blobId === null) {
@@ -38,17 +44,40 @@ const reauthenticateMessageSchema = z.object({
 	token: nonEmptyString,
 });
 
-const helloMessageSchema = z.object({
+export const legacyHelloMessageSchema = z.strictObject({
 	type: z.literal("hello"),
 	requestId: nonEmptyString,
 	lastKnownCursor: nonNegativeInteger,
 });
 
-const commitMutationsMessageSchema = z.object({
+const helloMessageSchema = z.object({
+	...legacyHelloMessageSchema.shape,
+	clientType: z.enum(CLIENT_KINDS),
+	clientVersion: z.string().refine(isStrictSemver),
+});
+
+const legacyBatch = z.array(commitMutationPayloadSchema).min(1).max(MAX_COMMIT_MUTATIONS);
+const contentBatch = z.array(v3MutationSchema).min(1).max(MAX_COMMIT_MUTATIONS);
+
+// Select one schema for the whole batch. A delete carries contentRef: null.
+const commitMutationsMessageSchema = z.strictObject({
 	type: z.literal("commit_mutations"),
 	requestId: nonEmptyString,
-	mutations: z.array(commitMutationPayloadSchema).min(1).max(100),
+	mutations: z.transform((input, ctx) => {
+		const first: unknown = Array.isArray(input) ? input[0] : null;
+		const schema = first && typeof first === "object" && "contentRef" in first ? contentBatch : legacyBatch;
+		const result = schema.safeParse(input);
+		if (result.success) return result.data;
+		for (const { path, message } of result.error.issues) {
+			ctx.issues.push({ code: "custom", path, message, input });
+		}
+		return z.NEVER;
+	}),
 });
+
+export function usesContentRefs(mutations: CommitMutationsMessage["mutations"]): mutations is V3Mutation[] {
+	return "contentRef" in mutations[0]!;
+}
 
 const entryStatePageCursorSchema = z.object({
 	updatedSeq: nonNegativeInteger,
@@ -90,7 +119,7 @@ const listDeletedEntriesMessageSchema = z.object({
 	limit: positiveInteger,
 });
 
-const restoreEntryVersionMessageSchema = z.object({
+const restoreEntryVersionMessageSchema = z.strictObject({
 	type: z.literal("restore_entry_version"),
 	requestId: nonEmptyString,
 	entryId: trimmedUuid,
@@ -98,7 +127,7 @@ const restoreEntryVersionMessageSchema = z.object({
 	baseRevision: nonNegativeInteger,
 	op: z.enum(["upsert", "delete"]),
 	blobId: trimmedUuid.nullable(),
-	encryptedMetadata: nonEmptyString,
+	encryptedMetadata: legacyMetadata,
 });
 
 const restoreEntryVersionPayloadSchema = restoreEntryVersionMessageSchema.omit({
@@ -106,7 +135,7 @@ const restoreEntryVersionPayloadSchema = restoreEntryVersionMessageSchema.omit({
 	requestId: true,
 });
 
-const restoreEntryVersionsMessageSchema = z.object({
+const restoreEntryVersionsMessageSchema = z.strictObject({
 	type: z.literal("restore_entry_versions"),
 	requestId: nonEmptyString,
 	restores: z.array(restoreEntryVersionPayloadSchema).min(1).max(100),
@@ -171,6 +200,7 @@ const presenceClearMessageSchema = z.object({
 });
 
 export const clientControlMessageSchema = z.discriminatedUnion("type", [
+	getObjectSchema,
 	helloMessageSchema,
 	reauthenticateMessageSchema,
 	commitMutationsMessageSchema,
@@ -192,17 +222,21 @@ export const clientControlMessageSchema = z.discriminatedUnion("type", [
 
 export type CommitMutationPayload = z.infer<typeof commitMutationPayloadSchema>;
 /** Single mutations are accepted by the internal RPC only. */
-export type CommitMutationMessage = {
-	type: "commit_mutation";
-	requestId: string;
-	mutation: CommitMutationPayload;
-};
 export type CommitMutationsMessage = z.infer<typeof commitMutationsMessageSchema>;
 export type ListEntryStatesMessage = z.infer<typeof listEntryStatesMessageSchema>;
 export type ListEntryVersionsMessage = z.infer<typeof listEntryVersionsMessageSchema>;
 export type ListDeletedEntriesMessage = z.infer<typeof listDeletedEntriesMessageSchema>;
+/** @deprecated Use commit_mutations with a mutationId and versionId per restore. */
 export type RestoreEntryVersionMessage = z.infer<typeof restoreEntryVersionMessageSchema>;
+/** @deprecated Use commit_mutations with a mutationId and versionId per restore. */
 export type RestoreEntryVersionsMessage = z.infer<typeof restoreEntryVersionsMessageSchema>;
 export type PurgeDeletedEntriesMessage = z.infer<typeof purgeDeletedEntriesMessageSchema>;
 export type PresenceSelection = z.infer<typeof presenceSelectionSchema>;
 export type ClientControlMessage = z.infer<typeof clientControlMessageSchema>;
+export type ClientSocketMessage = ClientControlMessage | PutBlockCommit;
+
+export const coordinatorWriteSchemas = {
+	commitMutations: commitMutationsMessageSchema,
+	restoreEntryVersion: restoreEntryVersionMessageSchema,
+	restoreEntryVersions: restoreEntryVersionsMessageSchema,
+};

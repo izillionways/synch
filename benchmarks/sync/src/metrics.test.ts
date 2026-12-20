@@ -1,7 +1,66 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { SyncMetrics } from "./metrics";
 
 afterEach(() => vi.useRealTimers());
+
+describe("local admission measurements", () => {
+  it("takes one transfer snapshot and copies only aggregate fields, including zeros", () => {
+    const metrics = new SyncMetrics();
+    const timing = { calls: 4, waitMs: 12, serviceMs: 34 };
+    const counters = {
+      peakChargedBytes: 70, peakRetainedBytes: 20, peakPendingAdmissions: 3, peakLegacyOverageBytes: 2,
+      peakExclusiveOverageBytes: 7,
+      admissionGrants: 4, admissionWaits: 5, admissionCancellations: 0, cacheEvictions: 6,
+      scheduling: {
+        peakCpuJobs: 1, peakDiskReads: 2, peakHttpRequests: 3, peakBulkHttpRequests: 2,
+        peakBulkPayloads: 2, peakProtectedPayloads: 1, peakWaitingPayloads: 4, targetChanges: 0,
+      },
+      stageTimings: { cpu: timing, disk: timing, readAndHash: timing, http: timing },
+    };
+    const live = {
+      ...counters, path: "private.md", vaultId: "private", entryId: 42,
+      scheduling: { ...counters.scheduling, vaultId: "private" },
+      stageTimings: { ...counters.stageTimings, http: { ...timing, path: "private.md" } },
+    };
+    const events: string[] = [];
+    metrics.startTransfer({
+      enableAdmissionMetrics() { events.push("enable"); },
+      admissionMetrics() {
+        events.push("read");
+        return live;
+      },
+    });
+    expect(events).toEqual(["enable"]);
+    metrics.fileCompleted("private.md");
+    metrics.stop();
+    live.admissionGrants++;
+    live.scheduling.targetChanges++;
+    live.stageTimings.http.calls++;
+    const snapshot = metrics.snapshot();
+    const existing = new SyncMetrics().snapshot();
+    expect(Object.fromEntries(Object.entries(snapshot).filter(([key]) => !(key in existing)))).toEqual(counters);
+    expect(JSON.stringify(snapshot)).not.toContain("private");
+    expect(metrics.snapshot()).toEqual(snapshot);
+    snapshot.scheduling!.peakCpuJobs++;
+    snapshot.stageTimings!.http.calls++;
+    expect(metrics.snapshot()).toMatchObject(counters);
+    expect(events).toEqual(["enable", "read"]);
+  });
+
+  it("fails a transfer when the enabled budget returns no measurements", () => {
+    const metrics = new SyncMetrics();
+    metrics.startTransfer({ enableAdmissionMetrics() {}, admissionMetrics: () => undefined });
+    expect(() => metrics.stop()).toThrow("Missing admission metrics");
+  });
+
+  it("keeps transfer measurements out of scans", () => {
+    const scan = new SyncMetrics();
+    scan.start();
+    scan.stop();
+    expect(scan.snapshot()).not.toHaveProperty("peakChargedBytes");
+    expect(scan.snapshot()).not.toHaveProperty("admissionGrants");
+  });
+});
 
 describe("push benchmark observations", () => {
   it("measures from run start, separates notes, and ignores replayed completions", () => {

@@ -4,7 +4,8 @@ use crate::{
     push::PushHost,
 };
 use js_sys::Error;
-use sync_runtime::transfer::{self, UploadFailure};
+use sync_content::transfer::UploadFailure;
+use sync_resources::transfer;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -42,7 +43,7 @@ impl PushHost {
 
 #[derive(Clone)]
 pub(crate) struct Browser;
-pub(crate) type BlobTransfers = transfer::Driver<Browser>;
+pub(crate) type Downloads = sync_runtime::application::Downloads<Browser>;
 
 impl sync_platform::Executor for Browser {
     fn now(&self) -> f64 {

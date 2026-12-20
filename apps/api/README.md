@@ -1,28 +1,82 @@
 # Synch API
 
-Cloudflare Workers and self-hosted Node share application logic. Keep platform
+Cloudflare Workers and self-hosted Bun share application logic. Keep platform
 I/O and lifecycle handling in runtime adapters. See the [module guide](src/server/modules/README.md)
 for ownership and dependency rules.
 
+## Self-hosted server
+
+[Docker](DOCKER.md) includes Bun and uses the existing `/data` volume. For a local
+checkout, install the Bun version from `.bun-version` alongside Node and pnpm.
+Run `pnpm -C apps/api dev:bun` with `apps/api/.env` configured. For production,
+`pnpm -C apps/api build:bun` builds the public assets and server, then
+`pnpm -C apps/api start` runs the bundle using the process environment.
+The web build and Cloudflare tooling still use Node.
+
+For an existing source install, switch `dev:node`, `build:node` and `start:node`
+to `dev:bun`, `build:bun` and `start:bun`. Update any service manager that
+directly starts the bundle to use `bun --no-env-file dist/server.mjs` with the
+same working directory, environment and `DATA_DIR`. Docker supplies this command
+automatically.
+
 ## Validation
 
-Run these checks **sequentially** from the repository root. Unit and Node E2E
-tests rebuild `public/` while Cloudflare tests serve files from it.
+Run these checks **sequentially** from the repository root. Unit and Bun E2E
+tests rebuild `public/` while Cloudflare tests serve files from it. Type checking
+requires Bun on your PATH at the version pinned in the root `.bun-version`.
 
 ```sh
 pnpm -C apps/api test:unit
 pnpm -C apps/api test:integration:cloudflare
-pnpm -C apps/api test:e2e:node
+pnpm -C apps/api test:e2e:bun
 pnpm -C apps/api typecheck
 ```
 
 For UI changes, also run `pnpm -C apps/api test:web`.
+
+### Docker upgrade checks
+
+From the repository root, build the candidate and run the same upgrade checks
+as CI on the local Docker architecture. These checks create disposable volumes
+and an isolated SeaweedFS bucket. They check encrypted notes, attachments,
+version history, the existing login session and SQLite recovery after a kill.
+
+```sh
+pnpm build:wasm
+docker build -f apps/api/Dockerfile -t synch-api:ci .
+docker pull ghcr.io/hjinco/synch-api:latest
+jq -r '.node[], .seaweedfs' tests/sync-e2e/docker/images.json | while read -r image; do
+  docker pull "$image"
+done
+SYNC_UPGRADE_MATRIX=1 pnpm -C tests/sync-e2e test:docker-upgrade
+```
+
+For a single disk upgrade, omit `SYNC_UPGRADE_MATRIX` and set
+`SYNC_UPGRADE_FROM_IMAGE` and `SYNC_UPGRADE_TO_IMAGE` to local image references.
+The defaults are the locally cached `ghcr.io/hjinco/synch-api:latest` and
+`synch-api:ci`. See [the rollout instructions](DOCKER.md#upgrading-a-node-installation-to-bun)
+before changing a live installation.
+
+## Cloudflare deployments
+
+The default `wrangler.jsonc` deploys the Community Worker. The managed build,
+development, deployment and D1 scripts select `wrangler.managed.jsonc` explicitly
+and keep the existing Worker name `synch-api-managed`. For manual Wrangler commands
+targeting that Worker, use `--config wrangler.managed.jsonc` in place of
+`--env managed`. Local development uses `.dev.vars` if present, otherwise
+Wrangler loads the default `.env` files. The managed scripts no longer
+automatically select `.dev.vars.managed` or `.env.managed`.
 
 ## Self-hosted Cloudflare updates
 
 In your deployment repository, select **Actions → Update Synch server → Run workflow**.
 Review the summary for changes to required secrets. Existing environments keep
 their own `secrets.required` lists, so configure any new secrets manually.
+
+Keep deployment settings in `wrangler.jsonc`. The updater copies
+`wrangler.managed.jsonc` from upstream on each update. It removes the old
+`env.managed` block only when it matches the saved template. If the block differs
+or no template exists, it stays local and the default Community deployment ignores it.
 
 ### Resolve a conflict
 

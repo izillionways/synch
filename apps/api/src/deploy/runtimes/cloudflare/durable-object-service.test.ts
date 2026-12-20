@@ -1,3 +1,4 @@
+import { V3_OBJECT_LIMITS } from "../../../server/engine";
 import { describe, expect, it, vi } from "vitest";
 
 import { CoordinatorSocketService } from "./durable-object-service";
@@ -7,6 +8,18 @@ const OPEN = 1;
 const CLOSED = 3;
 
 describe("CoordinatorSocketService", () => {
+	it("bounds pending binary bytes across slow readers of the same vault", () => {
+		const reader = testSocket(testSession());
+		const busy = testSocket(testSession());
+		Object.assign(busy, { bufferedAmount: 9 * 1024 * 1024 });
+		const service = new CoordinatorSocketService(testDurableObjectState([reader, busy]));
+		const id = service.connectionIdFor(reader);
+		expect(() => service.sendSocketBinary(id, new ArrayBuffer(48))).toThrow("transfer_busy");
+		expect(reader.send).not.toHaveBeenCalled();
+		Object.assign(busy, { bufferedAmount: 0 });
+		expect(service.sendSocketBinary(id, new ArrayBuffer(48))).toBe(true);
+	});
+
 	it("lists and closes live sockets with one platform enumeration", () => {
 		const first = testSocket(testSession());
 		const second = testSocket(testSession());
@@ -24,21 +37,40 @@ describe("CoordinatorSocketService", () => {
 		expect(closed.close).not.toHaveBeenCalled();
 	});
 
-	it("preserves the access version after a socket attachment is restored", () => {
-		const session = testSession({ accessVersion: 3 });
-		let attachment: unknown;
-		const socket = {
-			deserializeAttachment: () => attachment,
-			serializeAttachment: (value: unknown) => { attachment = value; },
-		} as unknown as WebSocket;
+	it("preserves client information through subscriptions and hibernation", () => {
+		const session = testSession({ accessVersion: 3, client: { type: "cli", version: "99.0.0" } });
+		const socket = testSocket(session);
 		const state = testDurableObjectState([socket]);
 		const service = new CoordinatorSocketService(state);
 		const connectionId = service.connectionIdFor(socket);
-		service.attachSocketSession(connectionId, session);
-
-		// A fresh adapter has no in-memory connection IDs, as after hibernation.
+		const updated = { ...session, wantsStorageStatus: true };
+		service.attachSocketSession(connectionId, updated);
 		const restored = new CoordinatorSocketService(state);
-		expect(restored.readSocketSession(connectionId)).toEqual(session);
+		restored.revalidateSockets();
+		expect(restored.readSocketSession(connectionId)).toEqual(updated);
+		expect(socket.close).not.toHaveBeenCalled();
+	});
+
+	it("closes outdated and unidentified sessions on wake while allowing an initial hello", () => {
+		const stale = testSocket(testSession({ client: { type: "cli", version: "0.0.0" } }));
+		const current = testSocket(testSession({ client: { type: "obsidian-plugin", version: "99.0.0" } }));
+		const legacy = testSocket(testSession());
+		const pending = testSocket(testSession({ helloPending: true }));
+		const state = testDurableObjectState([stale, current, legacy, pending]);
+		new CoordinatorSocketService(state).revalidateSockets();
+		expect(stale.close).toHaveBeenCalledExactlyOnceWith(4406, "update_required");
+		expect(stale.send).not.toHaveBeenCalled();
+		expect(current.close).not.toHaveBeenCalled();
+		expect(legacy.close).toHaveBeenCalledExactlyOnceWith(4406, "update_required");
+		expect(pending.close).not.toHaveBeenCalled();
+	});
+
+	it("isolates a malformed client attachment from other sessions on wake", () => {
+		const malformed = testSocket(testSession({ client: { type: "cli", version: "invalid" } }));
+		const current = testSocket(testSession({ client: { type: "cli", version: "99.0.0" } }));
+		new CoordinatorSocketService(testDurableObjectState([malformed, current])).revalidateSockets();
+		expect(malformed.close).toHaveBeenCalledExactlyOnceWith(4406, "update_required");
+		expect(current.close).not.toHaveBeenCalled();
 	});
 
 	it.each([0, -1, 1.5, Number.NaN, "3", null])(
@@ -93,12 +125,12 @@ describe("CoordinatorSocketService", () => {
 		const other = testSocket(testSession({ wantsStorageStatus: false }));
 		const service = new CoordinatorSocketService(testDurableObjectState([watcher, other]));
 		const storageStatus = { storageUsedBytes: 10, storageLimitBytes: 100 };
-		const policy = { storageLimitBytes: 100, maxFileSizeBytes: 50 };
+		const policy = { storageLimitBytes: 100 };
 
 		service.broadcastStorageStatus({ storageStatus });
 		service.broadcastPolicyUpdated({ policy, storageStatus });
 
-		const updated = { type: "policy_updated", policy, storageStatus };
+		const updated = { type: "policy_updated", policy: { ...policy, maxFileSizeBytes: 0 }, storageStatus, objectLimits: V3_OBJECT_LIMITS };
 		expect(watcher.send.mock.calls.map(([frame]) => JSON.parse(frame))).toEqual([
 			{ type: "storage_status_updated", storageStatus }, updated,
 		]);
@@ -163,7 +195,7 @@ describe("CoordinatorSocketService", () => {
 		const service = new CoordinatorSocketService(testDurableObjectState([socket]));
 
 		expect(service.readSocketSession("conn-1")).toBeNull();
-		service.closeExpiredSockets();
+		service.revalidateSockets();
 		expect(socket.close).toHaveBeenCalledWith(1012, "refresh sync credentials");
 	});
 });
@@ -197,11 +229,14 @@ function testSocket(
 	send: ReturnType<typeof vi.fn>;
 	close: ReturnType<typeof vi.fn>;
 } {
+	let attachment: unknown = session;
 	return {
+		bufferedAmount: 0,
 		readyState,
 		send: vi.fn(),
 		close: vi.fn(),
-		deserializeAttachment: vi.fn(() => session),
+		deserializeAttachment: () => attachment,
+		serializeAttachment: (value: unknown) => { attachment = value; },
 	} as unknown as WebSocket & {
 		send: ReturnType<typeof vi.fn>;
 		close: ReturnType<typeof vi.fn>;

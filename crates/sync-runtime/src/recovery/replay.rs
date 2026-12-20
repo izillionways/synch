@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    mutation::{self, Edit, Row, Update, Writer},
+    mutation::{self, Edit, Writer},
     rules,
 };
+use sync_vault_store::{Row, Update};
 
 #[allow(async_fn_in_trait)]
 pub trait JournalWrite: Writer {
@@ -59,14 +60,13 @@ async fn rebase<I: JournalWrite>(
         },
         None => Edit::Delete,
     };
-    let update = mutation::prepare(
-        io,
-        &base.entry_id,
-        path,
-        Some(base),
+    let update = mutation::EditIntent {
+        entry_id: &base.entry_id,
+        remote_path: path,
+        base: Some(base),
         edit,
-        Some(hash.is_some() && rules::auto_merge(path)),
-    )
+    }
+    .prepare(io, Some(hash.is_some() && rules::cache_merge_base(path)))
     .await?;
     io.save_update(update.into()).await
 }
@@ -155,7 +155,7 @@ pub(super) async fn replay_download<I: DownloadIo>(
             io.clear().await?;
         }
         AfterWrite::Rebase => {
-            if rules::auto_merge(path) {
+            if rules::cache_merge_base(path) {
                 io.cache().await?;
             }
             rebase(io, base, path, Some(&run.target_hash)).await?;

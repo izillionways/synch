@@ -2,7 +2,8 @@
 //! a read and check its identity again before returning any result.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use sync_content::stream::{RangeSource, SequentialSource, read_chunks};
 
 fn snapshot_error(error: io::Error) -> Error {
     if missing(&error) {
@@ -47,11 +48,141 @@ fn check_identity(open: &same_file::Handle, path: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Hold the inode across capture of the original. Hashing verifies bytes;
+/// checking the open file and its name again guards the publication step.
+pub(super) struct Capture {
+    file: same_file::Handle,
+    before: fs::Metadata,
+}
+impl Capture {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        let (file, before) = open_regular(path.to_owned())?;
+        Ok(Self { file, before })
+    }
+
+    pub(super) fn file(&self) -> &fs::File {
+        self.file.as_file()
+    }
+
+    pub(super) fn check(&self, path: &Path) -> Result<()> {
+        let after = self.file.as_file().metadata()?;
+        if after.len() != self.before.len() || after.modified()? != self.before.modified()? {
+            return Err(Error::StaleLocal);
+        }
+        check_identity(&self.file, path.to_owned())
+    }
+
+    pub(super) fn hash(&mut self, path: &Path) -> Result<String> {
+        let mut digest = Sha256::new();
+        let count = io::copy(
+            &mut self.file.as_file_mut().take(self.before.len()),
+            &mut digest,
+        )?;
+        if count != self.before.len() {
+            return Err(Error::StaleLocal);
+        }
+        self.check(path)?;
+        Ok(format!("{:x}", digest.finalize()))
+    }
+}
+
+pub(super) fn captured_hash(path: &Path) -> Result<String> {
+    Capture::open(path)?.hash(path)
+}
+
+pub(crate) struct Source {
+    vault: Vault,
+    path: String,
+    file: same_file::Handle,
+    before: fs::Metadata,
+}
+
+impl SequentialSource for Source {
+    type Error = Error;
+    fn length(&self) -> u64 {
+        self.before.len()
+    }
+    fn check_identity(&self) -> Result<()> {
+        let after = self.file.as_file().metadata()?;
+        if after.len() != self.before.len() || after.modified()? != self.before.modified()? {
+            return Err(Error::StaleLocal);
+        }
+        check_identity(&self.file, self.vault.target(&self.path)?)
+    }
+    fn read_next(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        if buffer.is_empty() {
+            return Err(Self::invalid("Empty read buffer"));
+        }
+        read_retry(self.file.as_file_mut(), buffer)
+    }
+    fn changed() -> Error {
+        Error::StaleLocal
+    }
+    fn invalid(message: &str) -> Error {
+        Error::Local(message.into())
+    }
+}
+
+impl RangeSource for Source {
+    fn read_range(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+        if offset
+            .checked_add(buffer.len() as u64)
+            .is_none_or(|end| end > self.length())
+        {
+            return Err(Error::Local("Range exceeds source length".into()));
+        }
+        self.check_identity()?;
+        let file = self.file.as_file_mut();
+        let cursor = file.stream_position()?;
+        let result = file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(buffer));
+        file.seek(SeekFrom::Start(cursor))?;
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(Error::StaleLocal),
+            result => result?,
+        }
+        self.check_identity()
+    }
+}
+
 impl Vault {
+    pub(crate) fn open_source(&self, path: &str, expected: Option<Stat>) -> Result<Source> {
+        let (file, before) = open_regular(self.target(path)?)?;
+        if before.len() > sync_platform::MAX_SAFE_INTEGER {
+            return Err(Error::Local("Invalid source length".into()));
+        }
+        if let Some(listed) = expected {
+            let current = stat(&before)?;
+            if current.mtime != listed.mtime || current.size != listed.size {
+                return Err(Error::StaleLocal);
+            }
+            check_identity(&file, self.target(path)?)?;
+        }
+        Ok(Source {
+            vault: self.clone(),
+            path: path.into(),
+            file,
+            before,
+        })
+    }
+
+    /// Open a bounded local source. Hold the file identity across range reads
+    /// and a sequential pass, without reopening between chunks.
+    pub fn source<'a>(
+        &'a self,
+        path: &'a str,
+        expected: Option<Stat>,
+    ) -> Result<impl RangeSource<Error = Error> + 'a> {
+        self.open_source(path, expected)
+    }
+
     pub fn hash(&self, path: &str, expected: Stat) -> Result<String> {
         self.digest(path, Some(expected), || Ok(()))
             .map(|(hash, _)| hash)
     }
+
+    pub(crate) const DIGEST_WINDOW: usize = 16 * 1024;
 
     pub(crate) fn digest(
         &self,
@@ -60,9 +191,9 @@ impl Vault {
         check: impl Fn() -> Result<()>,
     ) -> Result<(String, u64)> {
         let mut digest = Sha256::new();
-        let mut buffer = [0; 16 * 1024];
+        let mut buffer = [0; Self::DIGEST_WINDOW];
         check()?;
-        let len = self.read_chunks(path, expected, &mut buffer, |bytes| {
+        let len = read_chunks(&mut self.source(path, expected)?, &mut buffer, |bytes| {
             check()?;
             digest.update(bytes);
             Ok(())
@@ -70,24 +201,28 @@ impl Vault {
         Ok((format!("{:x}", digest.finalize()), len))
     }
 
-    /// The consumer can stop with an error at any boundary. Treat all data
-    /// as provisional until this returns successfully, including the last chunk.
-    pub(crate) fn read_chunks(
-        &self,
-        path: &str,
-        expected: Option<Stat>,
-        buffer: &mut [u8],
-        consume: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<u64> {
-        self.read_stable(path, expected, |reader| {
-            read_chunks(reader, buffer, consume)
-        })
+    pub fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        self.read_snapshot(path, None)
     }
 
-    pub fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        self.read_stable(path, None, |reader| {
+    pub(crate) fn read_snapshot(&self, path: &str, admitted: Option<Stat>) -> Result<Vec<u8>> {
+        self.read_stable(path, admitted, |reader| {
+            // The fixed v2 upload grant covers the file's exact length.
+            // Probe growth separately so the Vec never grows geometrically.
+            let too_large = || Error::Local("Cannot allocate file snapshot".into());
+            let length = usize::try_from(reader.limit() - 1).map_err(|_| too_large())?;
             let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes)?;
+            bytes.try_reserve_exact(length).map_err(|_| too_large())?;
+            bytes.resize(length, 0);
+            match reader.read_exact(&mut bytes) {
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(Error::StaleLocal);
+                }
+                result => result?,
+            }
+            if read_retry(reader, &mut [0])? != 0 {
+                return Err(Error::StaleLocal);
+            }
             Ok(bytes)
         })
     }
@@ -98,48 +233,24 @@ impl Vault {
         expected: Option<Stat>,
         read: impl FnOnce(&mut io::Take<&mut fs::File>) -> Result<T>,
     ) -> Result<T> {
-        let (mut file, before) = open_regular(self.target(path)?)?;
-        if let Some(listed) = expected {
-            let current = stat(&before)?;
-            if current.mtime != listed.mtime || current.size != listed.size {
-                return Err(Error::StaleLocal);
-            }
-            check_identity(&file, self.target(path)?)?;
-        }
-        // Leave exactly the growth probe unread when the snapshot still matches.
-        let mut reader = file.as_file_mut().take(before.len().saturating_add(1));
+        let mut source = self.open_source(path, expected)?;
+        // The legacy whole-buffer reader also stops at the growth probe.
+        let limit = source.length().saturating_add(1);
+        let mut reader = source.file.as_file_mut().take(limit);
         let result = read(&mut reader)?;
-        let remaining = reader.limit();
-        let after = file.as_file().metadata()?;
-        if remaining != 1
-            || after.len() != before.len()
-            || after.modified()? != before.modified()?
-        {
+        if reader.limit() != 1 {
             return Err(Error::StaleLocal);
         }
-        check_identity(&file, self.target(path)?)?;
+        source.check_identity()?;
         Ok(result)
     }
 }
 
-fn read_chunks(
-    mut reader: impl Read,
-    buffer: &mut [u8],
-    mut consume: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<u64> {
-    if buffer.is_empty() {
-        return Err(Error::Local("Empty read buffer".into()));
-    }
-    let mut total = 0;
+fn read_retry(mut reader: impl Read, buffer: &mut [u8]) -> Result<usize> {
     loop {
         match reader.read(buffer) {
-            Ok(0) => return Ok(total),
-            Ok(n) => {
-                consume(&buffer[..n])?;
-                total += n as u64;
-            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err.into()),
+            result => return result.map_err(Error::from),
         }
     }
 }
@@ -169,12 +280,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_recheck_the_admitted_source_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path(), dir.path()).unwrap();
+        let path = "note.md";
+        fs::write(dir.path().join(path), b"base").unwrap();
+        let admitted = vault.file_stat(path).unwrap().unwrap();
+        assert_eq!(vault.read_snapshot(path, Some(admitted)).unwrap(), b"base");
+        for changed in [b"larger".as_slice(), b"x"] {
+            fs::write(dir.path().join(path), changed).unwrap();
+            assert!(matches!(
+                vault.read_snapshot(path, Some(admitted)),
+                Err(Error::StaleLocal)
+            ));
+        }
+    }
+
+    #[test]
     fn current_hash_matches_buffered_reads_and_respects_protected_paths() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::new(dir.path(), dir.path()).unwrap();
-        for len in [0, 1, 1_048_577] {
+        for len in [0, 1, 4, 31, 32, 33, 1_048_577] {
             fs::write(dir.path().join("data.bin"), vec![0x5a; len]).unwrap();
             let bytes = vault.read_bytes("data.bin").unwrap();
+            assert_eq!(bytes.capacity(), len);
             assert_eq!(
                 vault.hash_current("data.bin").unwrap(),
                 format!("{:x}", Sha256::digest(bytes))
@@ -245,14 +374,140 @@ mod tests {
         let path = "note.md";
         fs::write(dir.path().join(path), b"old").unwrap();
         let listed = vault.file_stat(path).unwrap().unwrap();
-        let result = vault.read_chunks(path, Some(listed), &mut [0; 32], |_| {
-            vault
-                .stage_bytes(path, b"new")?
-                .install(Publish::Overwrite)?;
-            Ok(())
-        });
+        let result = read_chunks(
+            &mut vault.source(path, Some(listed)).unwrap(),
+            &mut [0; 32],
+            |_| {
+                vault
+                    .stage_bytes(path, b"new")?
+                    .install(Publish::Overwrite)?;
+                Ok(())
+            },
+        );
         assert!(matches!(result, Err(Error::StaleLocal)));
         assert_eq!(vault.read_bytes(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn empty_windows_cannot_masquerade_as_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path(), dir.path()).unwrap();
+        fs::write(dir.path().join("data"), b"a").unwrap();
+        let mut source = vault.source("data", None).unwrap();
+        assert!(source.read_next(&mut []).is_err());
+        let mut buf = [0];
+        assert_eq!(source.read_next(&mut buf).unwrap(), 1);
+        assert_eq!(&buf, b"a");
+        assert_eq!(source.read_next(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_completed_scan_keeps_the_same_file_for_range_reads_and_commit_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path(), dir.path()).unwrap();
+        let path = "data";
+        let file = dir.path().join(path);
+        fs::write(&file, b"abcdef").unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let listed = vault.file_stat(path).unwrap().unwrap();
+        let mut source = vault.source(path, Some(listed)).unwrap();
+        assert_eq!(
+            read_chunks(&mut source, &mut [0; 2], |_| Ok(())).unwrap(),
+            6
+        );
+        let mut block = [0; 3];
+        source.read_range(1, &mut block).unwrap();
+        assert_eq!(&block, b"bcd");
+        assert_eq!(source.read_next(&mut block).unwrap(), 0);
+        source.check_identity().unwrap();
+
+        vault
+            .stage_bytes(path, b"ABCDEF")
+            .unwrap()
+            .install(Publish::Overwrite)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+        assert!(matches!(source.check_identity(), Err(Error::StaleLocal)));
+        assert!(matches!(
+            source.read_range(0, &mut block),
+            Err(Error::StaleLocal)
+        ));
+    }
+
+    #[test]
+    fn range_reads_are_exact_bounded_and_preserve_the_forward_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path(), dir.path()).unwrap();
+        fs::write(dir.path().join("data"), b"abcdef").unwrap();
+        let mut source = vault.source("data", None).unwrap();
+        assert_eq!(source.length(), 6);
+        let mut buf = [0; 2];
+        assert_eq!(source.read_next(&mut buf).unwrap(), 2);
+        assert_eq!(&buf, b"ab");
+        source.read_range(4, &mut buf).unwrap();
+        assert_eq!(&buf, b"ef");
+        source.read_range(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"ab");
+        source.read_range(6, &mut []).unwrap();
+        assert!(source.read_range(7, &mut []).is_err());
+        assert!(source.read_range(5, &mut buf).is_err());
+        assert!(source.read_range(u64::MAX, &mut buf).is_err());
+        assert_eq!(source.read_next(&mut buf).unwrap(), 2);
+        assert_eq!(&buf, b"cd");
+        source.check_identity().unwrap();
+    }
+
+    #[test]
+    fn ranges_revalidate_the_open_snapshot_even_after_successful_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path(), dir.path()).unwrap();
+        let path = "data";
+        let file = dir.path().join(path);
+        for replace in [false, true] {
+            fs::write(&file, b"old").unwrap();
+            let listed = vault.file_stat(path).unwrap().unwrap();
+            let mut source = vault.source(path, Some(listed)).unwrap();
+            source.read_range(0, &mut [0; 1]).unwrap();
+            if replace {
+                vault
+                    .stage_bytes(path, b"new")
+                    .unwrap()
+                    .install(Publish::Overwrite)
+                    .unwrap();
+            } else {
+                fs::write(&file, b"longer").unwrap();
+            }
+            assert!(matches!(
+                source.read_range(1, &mut [0; 1]),
+                Err(Error::StaleLocal)
+            ));
+            assert!(matches!(
+                read_chunks(&mut source, &mut [0; 2], |_| Ok(())),
+                Err(Error::StaleLocal)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_range_cannot_follow_a_replaced_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path(), dir.path()).unwrap();
+        let parent = dir.path().join("folder");
+        let moved = dir.path().join("moved");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("file"), b"old").unwrap();
+        let mut source = vault.source("folder/file", None).unwrap();
+        fs::rename(&parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &parent).unwrap();
+        assert!(source.read_range(0, &mut [0; 3]).is_err());
+        assert!(vault.source("folder/file", None).is_err());
     }
 
     #[test]
@@ -271,14 +526,13 @@ mod tests {
                 }
             }
         }
-        let mut observed = Vec::new();
-        let len = read_chunks(Fragmented(0), &mut [0; 64], |bytes| {
-            observed.extend_from_slice(bytes);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!((observed, len), (vec![2, 3, 4], 3));
-        assert!(read_chunks(Fragmented(0), &mut [], |_| unreachable!()).is_err());
+        let mut reader = Fragmented(0);
+        let mut buffer = [0; 64];
+        for next in [2, 3, 4] {
+            assert_eq!(read_retry(&mut reader, &mut buffer).unwrap(), 1);
+            assert_eq!(buffer[0], next);
+        }
+        assert_eq!(read_retry(&mut reader, &mut buffer).unwrap(), 0);
     }
 
     #[test]
@@ -287,11 +541,15 @@ mod tests {
         let vault = Vault::new(dir.path(), dir.path()).unwrap();
         fs::write(dir.path().join("data"), b"abcdef").unwrap();
         let mut count = 0;
-        let result = vault.read_chunks("data", None, &mut [0; 2], |bytes| {
-            count += 1;
-            assert_eq!(bytes, b"ab");
-            Err(Error::closed())
-        });
+        let result = read_chunks(
+            &mut vault.source("data", None).unwrap(),
+            &mut [0; 2],
+            |bytes| {
+                count += 1;
+                assert_eq!(bytes, b"ab");
+                Err(Error::closed())
+            },
+        );
         assert!(matches!(result, Err(Error::Connection(_))));
         assert_eq!(count, 1);
     }

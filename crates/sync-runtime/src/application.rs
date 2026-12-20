@@ -6,8 +6,9 @@ use crate::{
 };
 use std::cell::Cell;
 pub mod activity;
-mod blobs;
-pub use blobs::{BlobTransfers, UploadContent};
+pub mod blocks;
+mod transfers;
+pub use transfers::{Downloads, UploadContent};
 mod driver;
 mod events;
 mod isolated;

@@ -47,6 +47,7 @@ pub(crate) struct Run {
     pub(crate) session: std::rc::Weak<std::cell::RefCell<Option<Run>>>,
     pub(crate) live: Rc<Live>,
     pub(crate) engine: Rc<Engine>,
+    pub(crate) rules: Rc<crate::rules::RuleCache>,
     pub(crate) app: crate::app::App,
     pub(crate) vault: crate::platform::Vault,
     pub(crate) io: Io,
@@ -75,6 +76,7 @@ impl Run {
             Ok(JsValue::UNDEFINED)
         }));
     }
+    #[cfg(feature = "test-support")]
     pub(crate) fn stop(&self, all: bool) -> Result<(), JsValue> {
         self.engine.stop(self, all)
     }
@@ -82,6 +84,16 @@ impl Run {
 
 impl sync_runtime::SessionHost<Socket> for Run {
     type Abort = crate::connection::AbortController;
+    fn invalidate_stages(&self) {
+        if let Some(queue) = &self.live.stages {
+            queue.invalidate();
+        }
+    }
+    fn close_stages(&self) {
+        if let Some(queue) = &self.live.stages {
+            queue.close();
+        }
+    }
     fn lifetimes(&self) -> &crate::connection::Lifetimes {
         &self.live.connections
     }
@@ -187,9 +199,9 @@ impl sync_runtime::application::TransferHost for Run {
     ) {
         self.open_pull(store, policy, socket, activity)
     }
-    fn upload_limits(&self, socket: &Socket) -> (u64, Option<usize>) {
+    fn upload_workers(&self) -> Option<usize> {
         let io: &crate::push::PushHost = self.vault.as_ref();
-        (socket.file_limit(), io.workers())
+        io.workers()
     }
     async fn upload_vault(&self) -> Result<String, JsValue> {
         let io: &crate::push::PushHost = self.vault.as_ref();
@@ -242,6 +254,11 @@ impl SyncRuntime {
     pub fn sync_busy(&self) -> bool {
         self.run().is_ok() && self.engine.has_in_flight_sync()
     }
+}
+
+#[cfg(feature = "test-support")]
+#[wasm_bindgen]
+impl SyncRuntime {
     #[wasm_bindgen(js_name=startAutoSync, unchecked_return_type="Promise<boolean>")]
     pub fn start(&self) -> Promise {
         self.session_promise(async |run| Ok(run.engine.start(&run).await?.into()))

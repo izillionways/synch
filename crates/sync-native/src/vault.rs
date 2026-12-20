@@ -1,6 +1,8 @@
 mod conditional;
 mod source;
+pub(crate) use source::Source;
 mod staging;
+mod volume;
 use crate::Error;
 use chrono::{Datelike, Local, Timelike};
 use std::{
@@ -11,16 +13,20 @@ use std::{
     sync::{Arc, Mutex},
     time::UNIX_EPOCH,
 };
-use sync_runtime::{
-    mutation::Stat,
-    rules::{self, LocalTime, PathClass, PathRules},
-    vault::{Expected, Publish, StagedWrite, Writer},
+use sync_content::blob::VerifiedContent;
+use sync_runtime::rules::{self, LocalTime, PathClass, PathRules};
+use sync_vault_io::{
+    Expected, Writer,
+    staging::{Publish, StagedWrite},
 };
+use sync_vault_store::Stat;
+pub(crate) use volume::volume;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone)]
 pub struct Vault {
     root: PathBuf,
+    download_journal: PathBuf,
     root_handle: Arc<same_file::Handle>,
     pub(crate) rules: Arc<PathRules>,
     unsupported_replacements: Arc<Mutex<HashSet<String>>>,
@@ -63,7 +69,7 @@ pub fn local_time() -> LocalTime {
     }
 }
 impl Vault {
-    pub(crate) fn new(root: &Path, _database: &Path) -> Result<Self> {
+    pub(crate) fn new(root: &Path, state_dir: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         if !root.is_dir() {
             return Err(Error::Local("Expected a vault directory".into()));
@@ -71,11 +77,12 @@ impl Vault {
         #[cfg(target_os = "macos")]
         let store_device = {
             use std::os::unix::fs::MetadataExt;
-            _database.metadata()?.dev()
+            state_dir.metadata()?.dev()
         };
         Ok(Self {
             #[cfg(target_os = "macos")]
             store_device,
+            download_journal: state_dir.join("downloads-v1"),
             root_handle: Arc::new(same_file::Handle::from_path(&root)?),
             root,
             unsupported_replacements: Default::default(),
@@ -179,12 +186,20 @@ impl Vault {
             Err(e) => Err(e.into()),
         }
     }
+    #[cfg(test)]
     pub fn list(&self) -> Result<Vec<(String, Stat)>> {
+        self.list_checked(&|| Ok(()))
+    }
+    pub(crate) fn list_checked(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<(String, Stat)>> {
         let mut queue = vec![String::new()];
         let mut files = Vec::new();
         while let Some(folder) = queue.pop() {
             let dir = self.path(&folder)?;
             for entry in fs::read_dir(dir)? {
+                check()?;
                 let entry = entry?;
                 let name = entry
                     .file_name()
@@ -210,8 +225,8 @@ impl Vault {
                 } else if ty.is_file()
                     && self.rules.select(&path, false).included
                     && !self.excluded(&path)?
-                    && let Some(stat) = self.file_stat(&path)?
                 {
+                    let stat = self.file_stat(&path)?.ok_or(Error::StaleLocal)?;
                     files.push((path, stat));
                 }
             }
@@ -287,10 +302,10 @@ impl Writer for Vault {
     async fn stage_verified<'a>(
         &'a self,
         path: &'a str,
-        content: &'a sync_runtime::blob::VerifiedContent<Vec<u8>>,
+        content: &'a VerifiedContent<Vec<u8>>,
     ) -> Result<impl StagedWrite<Error = Error> + 'a> {
-        sync_runtime::vault::parents(self, path).await?;
-        self.stage_bytes(path, content.bytes())
+        sync_vault_io::parents(self, path).await?;
+        self.stage_verified_bytes(path, content).await
     }
     async fn binary(&self, path: &str, bytes: &Vec<u8>) -> Result<()> {
         self.stage_bytes(path, bytes)?

@@ -1,10 +1,10 @@
-import { setIcon, setTooltip, Setting } from "obsidian";
+import { Notice, setIcon, setTooltip, Setting } from "obsidian";
 import { t } from "../../../i18n";
 import type { SynchSettingsController } from "../controller";
 import type { SynchBlockedSyncFile, SynchStorageDisplayState } from "../../contracts";
 import { formatStorageDescription, formatSyncDescription, getStoragePercent, shouldShowSyncSpinner } from "../format";
 import {
-  FileSizeBlockedWarningControls,
+  BlockedFileWarningControls,
   ProgressBarControl,
   RefreshSettings,
   StorageRowSettingControls,
@@ -56,8 +56,8 @@ export function populateSyncStatusSetting(
   const refreshSyncDescription = (): void => {
     syncDescriptionEl.setText(getSyncDescription());
   };
-  const fileSizeWarning = createFileSizeBlockedWarningControls(syncSetting, controller);
-  fileSizeWarning.refreshFileSizeBlockedWarning();
+  const blockedFileWarning = createBlockedFileWarningControls(syncSetting, controller);
+  blockedFileWarning.refreshBlockedFileWarning();
   let spinnerEl: HTMLElement | null = null;
   const refreshSyncSpinner = (): void => {
     const shouldShow = shouldShowSyncSpinner(controller.getSyncState());
@@ -76,18 +76,29 @@ export function populateSyncStatusSetting(
     }
   };
   refreshSyncSpinner();
+  const setSyncEnabled = async (enabled: boolean): Promise<void> => {
+    try {
+      await controller.setSyncEnabled(enabled);
+    } catch {
+      new Notice(t(enabled ? "error.autoSyncResume" : "sync.pauseSaveFailed"));
+    }
+  };
+  if (controller.hasUnsavedPause()) {
+    syncSetting.addButton((button) =>
+      button.setButtonText(t("sync.retryPauseSave")).onClick(() => setSyncEnabled(false)),
+    );
+  }
+  const enabled = controller.isSyncEnabled();
   syncSetting.addButton((button) =>
     button
-      .setButtonText(controller.isSyncEnabled() ? t("sync.stop") : t("sync.start"))
-      .onClick(async () => {
-        await controller.setSyncEnabled(!controller.isSyncEnabled());
-      }),
+      .setButtonText(enabled ? t("sync.stop") : t("sync.start"))
+      .onClick(() => setSyncEnabled(!enabled)),
   );
   if (controller.getSyncIntervalMs() > 0) {
     syncSetting.addButton((button) =>
       button
         .setButtonText(t("sync.now"))
-        .setDisabled(!controller.isSyncEnabled())
+        .setDisabled(!enabled)
         .onClick(async () => {
           await controller.syncNow();
         }),
@@ -99,8 +110,8 @@ export function populateSyncStatusSetting(
       refreshSyncDescription();
       refreshSyncSpinner();
     },
-    refreshFileSizeBlockedWarning: () => {
-      fileSizeWarning.refreshFileSizeBlockedWarning();
+    refreshBlockedFileWarning: () => {
+      blockedFileWarning.refreshBlockedFileWarning();
     },
   };
 }
@@ -151,10 +162,10 @@ function applyStorageDisplayState(
 }
 
 
-function createFileSizeBlockedWarningControls(
+function createBlockedFileWarningControls(
   syncSetting: Setting,
   controller: SynchSettingsController,
-): FileSizeBlockedWarningControls {
+): BlockedFileWarningControls {
   let run = 0;
   let icon: HTMLElement | null = null;
 
@@ -176,36 +187,20 @@ function createFileSizeBlockedWarningControls(
     }
 
     icon = syncSetting.descEl.createSpan({
-      cls: "synch-sync-file-size-warning-icon",
+      cls: "synch-sync-blocked-file-warning-icon",
     });
     icon.setAttribute("aria-hidden", "true");
     setIcon(icon, "triangle-alert");
-    setTooltip(icon, formatBlockedSyncTooltip(blockedFiles), {
+    setTooltip(icon, t("sync.incompatiblePathBlockedCount", { count: blockedFiles.length }), {
       delay: 1,
       placement: "right",
     });
   }
 
   return {
-    refreshFileSizeBlockedWarning(): void {
+    refreshBlockedFileWarning(): void {
       run += 1;
       void refresh(run);
     },
   };
-}
-
-function formatBlockedSyncTooltip(blockedFiles: SynchBlockedSyncFile[]): string {
-  const incompatiblePathCount = blockedFiles.filter(
-    (file) => file.reason === "incompatible_path",
-  ).length;
-  const fileSizeCount = blockedFiles.length - incompatiblePathCount;
-
-  return [
-    fileSizeCount > 0 ? t("sync.fileSizeBlocked", { count: fileSizeCount }) : null,
-    incompatiblePathCount > 0
-      ? t("sync.incompatiblePathBlockedCount", { count: incompatiblePathCount })
-      : null,
-  ]
-    .filter((message): message is string => message !== null)
-    .join(" ");
 }

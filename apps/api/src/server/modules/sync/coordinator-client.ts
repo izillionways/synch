@@ -19,7 +19,7 @@ export type CoordinatorStub = {
 
 /**
  * Structural, not `DurableObjectStub`-typed: on Cloudflare this is a real DO
- * namespace binding; Node supplies the same fetch and typed authorization RPC.
+ * namespace binding; Bun supplies the same fetch and typed authorization RPC.
  * Fetch-only transports can use the authenticated internal HTTP endpoint.
  */
 export type CoordinatorNamespace = {
@@ -31,6 +31,10 @@ export class CoordinatorClient {
 
 	fetch(vaultId: string, request: Request): Promise<Response> {
 		return this.namespace.getByName(vaultId).fetch(request);
+	}
+
+	upload(vaultId: string, request: Request): Promise<Response> {
+		return this.fetch(vaultId, request);
 	}
 
 	private async request(vaultId: string, path: string, init?: RequestInit): Promise<Response> {
@@ -47,8 +51,8 @@ export class CoordinatorClient {
 	}
 
 	async resumeSync(vaultId: string): Promise<void> {
-		const response = await this.request(vaultId, "sync-resume", { method: "POST" });
-		if (response.status === 409) throw new SyncAccessApplicationError("sync_paused");
+		const response = await this.request(vaultId, "sync-resume-client", { method: "POST" });
+		if (response.status === 409 || response.status === 503) throw new SyncAccessApplicationError("sync_paused");
 		if (!response.ok) throw new Error(`failed to resume sync: ${response.status}`);
 	}
 
@@ -141,11 +145,11 @@ export class CoordinatorClient {
 	}
 
 	applyVaultPolicy(vaultId: string, limits: SubscriptionPlanPolicy["limits"]) {
-		const { storageLimitBytes, maxFileSizeBytes, versionHistoryRetentionDays } = limits;
+		const { storageLimitBytes, versionHistoryRetentionDays } = limits;
 		return this.request(vaultId, "policy", {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ limits: { storageLimitBytes, maxFileSizeBytes, versionHistoryRetentionDays } }),
+			body: JSON.stringify({ limits: { storageLimitBytes, versionHistoryRetentionDays } }),
 		});
 	}
 

@@ -15,8 +15,9 @@ use zeroize::Zeroizing;
 use super::{install::capture_source, replay::merge_io, *};
 use crate::{
     coordinator::{self, Coordinator},
-    store::{Plan, Tables, fixture::Memory},
+    test_support::Memory,
 };
+use sync_vault_store::{Plan, Tables};
 
 #[derive(Debug, PartialEq)]
 enum Error {
@@ -56,7 +57,7 @@ struct Fake {
 
 impl Fake {
     fn note_state(&self) -> Value {
-        crate::store::fixture::ask(&self.tables, json!({"state":"note"}))
+        sync_vault_store::fixture::ask(&self.tables, json!({"state":"note"}))
     }
 
     fn new(files: &[(&str, &str)]) -> Self {
@@ -131,7 +132,6 @@ fn sha256(bytes: &[u8]) -> String {
 
 #[derive(Clone, Default)]
 struct TestReservation {
-    charges: std::rc::Rc<RefCell<Vec<f64>>>,
     reserved: std::rc::Rc<Cell<bool>>,
     reject_reservation: bool,
 }
@@ -139,11 +139,13 @@ struct TestReservation {
 impl Reservation for TestReservation {
     type Error = Error;
     fn retain(&self, bytes: f64) -> Result<(), Error> {
-        self.charges.borrow_mut().push(bytes);
         if self.reject_reservation {
             return Err(Error::Invalid(format!("reservation denied: {bytes}")));
         }
         Ok(())
+    }
+    fn pin(&self) -> Result<sync_resources::memory::Hold, Self::Error> {
+        Ok(Default::default())
     }
     fn release(&self) {
         assert!(self.reserved.replace(false));
@@ -172,7 +174,7 @@ impl ports::Stages<Error> for Fake {
     }
 }
 
-impl crate::vault::VaultContent for Fake {
+impl sync_vault_io::VaultContent for Fake {
     type Reservation = TestReservation;
     async fn exists(&self, path: &str) -> Result<bool, Error> {
         Ok(self.files.borrow().contains_key(path))
@@ -382,13 +384,13 @@ impl Host for Fake {
         Ok(self.excluded.get() == Some(path))
     }
 
-    async fn local_at(&self, path: &str) -> Result<Option<crate::mutation::Row>, Error> {
-        crate::store::local_at(&self.tables, path)
+    async fn local_at(&self, path: &str) -> Result<Option<sync_vault_store::Row>, Error> {
+        sync_vault_store::local_at(&self.tables, path)
             .await
             .map_err(Error::Store)
     }
     async fn query<Q: read::Read>(&self, query: Q) -> Result<Q::Output, Error> {
-        crate::store::query(&self.tables, query)
+        sync_vault_store::query(&self.tables, query)
             .await
             .map_err(Error::Store)
     }
@@ -439,14 +441,15 @@ async fn install_async(host: &Fake, path: &str, replace: bool) -> Result<bool, E
             },
             path,
             previous: None,
-            content: &content,
             transfer: &(),
             ciphertext: Some(&ciphertext),
         },
+        &content,
         InstallPlan {
             expected: replace.then_some(expected.as_str()),
             pending: None,
             text: path.ends_with(".md"),
+            capture_id: None,
             merge_source: None,
             local_path: None,
         },
@@ -467,6 +470,22 @@ fn an_edit_during_journal_persistence_cancels_the_unwritten_download() {
     assert_eq!(run(installing), Ok(false));
     assert_eq!(host.text("note.md").as_deref(), Some("independent edit"));
     assert!(host.journals.borrow().is_empty());
+}
+
+#[test]
+fn a_new_file_claimed_during_journaling_is_never_overwritten() {
+    let host = Fake::new(&[]);
+    host.journal_saved.close();
+    let mut installing = std::pin::pin!(install_async(&host, "photo.png", false));
+    assert!(installing.as_mut().now_or_never().is_none());
+    assert!(host.journals.borrow().contains_key("note"));
+    assert!(host.files.borrow().is_empty());
+    host.write_bytes("photo.png", b"local").unwrap();
+    host.journal_saved.open();
+    assert_eq!(run(installing), Ok(false));
+    assert_eq!(host.text("photo.png").as_deref(), Some("local"));
+    assert!(host.journals.borrow().is_empty());
+    assert!(!host.logged().iter().any(|e| e == "write photo.png"));
 }
 
 #[test]
@@ -615,6 +634,22 @@ fn merge_intent() -> MergeIntent {
         },
     }))
     .unwrap()
+}
+
+#[test]
+fn preserving_a_merge_requires_capacity_before_decoding() {
+    let host = Fake::new(&[]);
+    let mut intent = merge_intent();
+    intent.keep_source = Some(true);
+    intent.staged.as_mut().unwrap().merged_ciphertext = "AAAA".into();
+    let mut reservation = host.reservation.clone();
+    reservation.reject_reservation = true;
+    let replay = merge_io(&host, reservation, intent);
+    assert_eq!(
+        run(replay.copy()),
+        Err(Error::Invalid("reservation denied: 16".into()))
+    );
+    assert!(host.files.borrow().is_empty());
 }
 
 #[test]
@@ -778,7 +813,7 @@ fn obsolete_download_cleans_its_stage_and_journal_without_replaying_over_a_newer
         .insert(stage.clone(), REMOTE.as_bytes().to_vec());
     let latest = b"revision five";
     host.write_bytes("note.md", latest).unwrap();
-    crate::store::fixture::apply(
+    sync_vault_store::fixture::apply(
         &host.tables,
         json!({"upsert": {
             "entry": {"entryId":"note","path":"note.md","revision":5,"blobId":"latest",
@@ -849,6 +884,7 @@ fn excluded_and_canceled_replays_release_the_reservation_and_preserve_the_intent
     );
     assert!(!host.reservation.reserved.get());
 
+    assert!(state.recovery_pending("note"));
     // Cancel the future after it has loaded the ciphertext and before it owns the path.
     host.excluded.set(None);
     let file_lock = run(state
@@ -868,11 +904,13 @@ fn excluded_and_canceled_replays_release_the_reservation_and_preserve_the_intent
     assert!(!host.reservation.reserved.get());
     assert!(host.journals.borrow().contains_key("note"));
     assert_eq!(host.files.borrow()["note.md"], torn);
+    assert!(state.recovery_pending("note"));
     drop(file_lock);
     assert_eq!(
         run(crate::recovery::recover(&state, &NoOwners, &host)),
         Ok(true)
     );
+    assert!(!state.recovery_pending("note"));
     assert_eq!(host.text("note.md").as_deref(), Some(REMOTE));
 }
 
@@ -919,6 +957,41 @@ fn recovery_discards_a_journal_removed_while_waiting_for_the_path() {
     assert_eq!(host.journal_reads.get(), reads + 2);
     assert_eq!(host.files.borrow()["note.md"], torn);
     assert_eq!(host.files.borrow().len(), 1);
+}
+
+#[test]
+fn replay_never_substitutes_cached_bytes_for_a_present_journal_envelope() {
+    let host = Fake::new(&[("note.md", BASE)]);
+    let torn = tear_download(&host, 7);
+    let wrong = run(host.cipher.encrypt_blob(&b"other".to_vec(), "remote")).unwrap();
+    let correct = host
+        .journals
+        .borrow_mut()
+        .get_mut("note")
+        .unwrap()
+        .2
+        .replace(wrong.clone())
+        .unwrap();
+    host.cached
+        .borrow_mut()
+        .insert("remote".into(), correct.clone());
+    let state = Coordinator::default();
+    let recover = || run(crate::recovery::recover(&state, &NoOwners, &host));
+    let before = host.logged();
+    assert_eq!(
+        recover(),
+        Err(Error::Invalid(
+            "Interrupted write has an invalid content hash.".into()
+        ))
+    );
+    assert_eq!(host.files.borrow()["note.md"], torn);
+    assert_eq!(host.logged(), before);
+    assert_eq!(host.cached.borrow()["remote"], correct);
+    host.journals.borrow_mut().get_mut("note").unwrap().2 = Some(correct);
+    host.cached.borrow_mut().insert("remote".into(), wrong);
+    assert!(recover().unwrap());
+    assert_eq!(host.text("note.md").as_deref(), Some(REMOTE));
+    assert!(host.journals.borrow().is_empty());
 }
 
 #[test]
@@ -1122,26 +1195,38 @@ fn merge_commit_rechecks_the_attachment_between_store_writes() {
 }
 
 #[test]
-fn vault_reads_charge_growth_after_the_initial_file_estimate() {
-    use crate::vault::VaultContent;
-    let host = Fake::new(&[("a.md", "abcde")]);
-    let merged = host
-        .read_for_merge("a.md", 2., &host.reservation)
-        .now_or_never()
-        .unwrap()
-        .unwrap();
-    assert_eq!(merged, b"abcde");
-    assert_eq!(host.reservation.charges.take(), [16., 24.]);
-    let (_, verified) = host
-        .verified_read("a.md", 3., &host.reservation)
-        .now_or_never()
-        .unwrap()
-        .unwrap();
-    assert_eq!(verified, merged);
-    assert_eq!(host.reservation.charges.take(), [24., 16.]);
-    host.read_for_merge("a.md", 6., &host.reservation)
-        .now_or_never()
-        .unwrap()
-        .unwrap();
-    assert_eq!(host.reservation.charges.take(), [48.]);
+fn legacy_journal_cannot_overwrite_a_v3_file_or_discard_recovery_data() {
+    const ID: &str = "00000000-0000-4000-8000-00000000000b";
+    let host = Fake::new(&[("note.md", BASE)]);
+    let torn = tear_download(&host, 7);
+    let (mut intent, source, target) = host.journals.borrow_mut().remove("note").unwrap();
+    let Intent::Download(download) = &mut intent else {
+        panic!()
+    };
+    download.entry_id = ID.into();
+    host.journals
+        .borrow_mut()
+        .insert(ID.into(), (intent, source, target));
+    sync_vault_store::fixture::apply(
+        &host.tables,
+        json!({"upsert":{"entry":{
+            "entryId":ID,"path":"note.md","revision":2,"blobId":null,
+            "hash":sha256(BASE.as_bytes()),"deleted":false,"updatedAt":2,
+            "v3":{"metadataKeyVersion":1,"contentKeyVersion":1,"length":BASE.len(),
+               "contentRef":{"rootKind":"block","rootId":"00000000-0000-4000-8000-00000000000c"}}
+        }}}),
+    )
+    .unwrap();
+    host.log.borrow_mut().clear();
+    let before = host.tables.get(ID);
+    let result = run(crate::recovery::recover(
+        &Coordinator::default(),
+        &NoOwners,
+        &host,
+    ));
+    assert!(matches!(result, Err(Error::Invalid(ref error)) if error.contains("v3")));
+    assert_eq!(host.files.borrow()["note.md"], torn);
+    assert_eq!(host.tables.get(ID), before);
+    assert!(host.journals.borrow().contains_key(ID));
+    assert!(host.logged().is_empty());
 }

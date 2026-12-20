@@ -40,9 +40,7 @@ export type SynchStorageDisplayState =
 
 export interface SynchBlockedSyncFile {
   path: string;
-  reason?: "file_too_large" | "incompatible_path";
-  encryptedSizeBytes: number | null;
-  maxFileSizeBytes: number | null;
+  reason: "incompatible_path";
 }
 
 export type SynchCommunityPluginUpdateStatus =
@@ -67,26 +65,10 @@ export type SynchCommunityPluginUpdateStatus =
     };
 
 export type SynchServerCompatibilityStatus =
+  | { state: "idle" }
   | {
-      state: "idle";
-    }
-  | {
-      state: "ok";
+      state: "update_required" | "server_update_required" | "server_update_recommended" | "sync_unavailable";
       currentVersion: string;
-      minVersion: string;
-      apiMajor: number;
-    }
-  | {
-      state: "update_required";
-      currentVersion: string;
-      minVersion: string;
-      message: string;
-    }
-  | {
-      state: "incompatible";
-      currentVersion: string;
-      minVersion: string;
-      apiMajor: number;
       message: string;
     };
 

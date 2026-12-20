@@ -1,12 +1,18 @@
 use crate::{Operation, rules};
+use serde::{Deserialize, Serialize};
+use sync_merge::MergeStrategy;
+
+/// Both sync protocols currently install clean merges through a text writer.
+pub(crate) fn merge_for_text_writer(path: &str) -> Option<MergeStrategy> {
+    rules::merge_strategy(path).filter(|_| rules::supports_text_replacement(path))
+}
+
 pub fn conflict_policy(value: &str) -> Policy {
     match value {
         "prefer-remote" => Policy::PreferRemote,
         _ => Policy::ConflictCopy,
     }
 }
-
-use serde::{Deserialize, Serialize};
 
 pub enum Policy {
     ConflictCopy,
@@ -92,23 +98,13 @@ pub(crate) fn pending_attempts(input: PendingConflict) -> Vec<Attempt> {
     }
     if let Some(source) = source
         && source.local_path.as_deref() == Some(path)
-        && rules::auto_merge(path)
+        && merge_for_text_writer(path).is_some()
         && source.base_blob_id.is_some_and(|id| !id.is_empty())
         && source.base_hash.is_some_and(|hash| !hash.is_empty())
     {
         attempts.push(Attempt::Merge);
     }
     attempts
-}
-
-/// Invalid UTF-8 falls back to the conflict policy. Preserve BOMs as content.
-pub(crate) fn merge_bytes(base: &[u8], local: &[u8], remote: &[u8]) -> Option<Vec<u8>> {
-    crate::merge_text3(
-        std::str::from_utf8(base).ok()?,
-        std::str::from_utf8(local).ok()?,
-        std::str::from_utf8(remote).ok()?,
-    )
-    .map(String::into_bytes)
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ import type { CoordinatorStorageHandle } from "./storage-handle";
 import {
 	CoordinatorMaintenanceScheduler,
 } from "../../../../deploy/runtimes/cloudflare/maintenance-scheduler";
-import { NodeMaintenanceScheduler } from "../../../../deploy/runtimes/node/node-maintenance-scheduler";
+import { BunMaintenanceScheduler } from "../../../../deploy/runtimes/bun/maintenance-scheduler";
 
 const cleanups: Array<() => void> = [];
 
@@ -19,13 +19,14 @@ beforeEach(() => {
 afterEach(() => {
 	cleanups.splice(0).forEach((dispose) => dispose());
 	closeAllTestSqliteCoordinators();
-	vi.useRealTimers();
+	// Restore spies on the fake clock before putting the real timers back.
 	vi.restoreAllMocks();
+	vi.useRealTimers();
 });
 
-function createScheduler(runtime: "cloudflare" | "node", handle: CoordinatorStorageHandle) {
-	if (runtime === "node") {
-		const scheduler = new NodeMaintenanceScheduler(handle, async () => {});
+function createScheduler(runtime: "cloudflare" | "bun", handle: CoordinatorStorageHandle) {
+	if (runtime === "bun") {
+		const scheduler = new BunMaintenanceScheduler(handle, async () => {});
 		cleanups.push(() => scheduler.dispose());
 		return { scheduler, armed: async () => vi.getTimerCount() > 0 };
 	}
@@ -41,7 +42,7 @@ function createScheduler(runtime: "cloudflare" | "node", handle: CoordinatorStor
 	return { scheduler, armed: async () => alarm !== null };
 }
 
-describe.each(["cloudflare", "node"] as const)("%s durable maintenance", (runtime) => {
+describe.each(["cloudflare", "bun"] as const)("%s durable maintenance", (runtime) => {
 	it("keeps the earliest schedule, leaves a quiet window for GC, drains in order and clears its alarm", async () => {
 		const { handle } = await createSqliteCoordinator();
 		const { scheduler, armed } = createScheduler(runtime, handle);
@@ -57,6 +58,7 @@ describe.each(["cloudflare", "node"] as const)("%s durable maintenance", (runtim
 		const order: string[] = [];
 		await scheduler.drain({
 			socket_expiry: async () => null,
+			blob_io: async () => null,
 			blob_gc: async () => { order.push("gc"); return null; },
 			health_summary_flush: async () => { order.push("health"); return null; },
 		}, 31_000);
@@ -74,6 +76,7 @@ describe.each(["cloudflare", "node"] as const)("%s durable maintenance", (runtim
 		const failure = new Error("storage unavailable");
 		const handlers = {
 			socket_expiry: async () => null,
+			blob_io: async () => null,
 			blob_gc: async () => null,
 			health_summary_flush: vi.fn<() => Promise<number | null>>().mockRejectedValue(failure),
 		};
@@ -100,7 +103,12 @@ describe.each(["cloudflare", "node"] as const)("%s durable maintenance", (runtim
 		const { scheduler, armed } = createScheduler(runtime, handle);
 		await scheduler.defer("health_summary_flush", 1_000);
 		const handler = vi.fn(async () => 1_000);
-		await scheduler.drain({ socket_expiry: async () => null, blob_gc: async () => null, health_summary_flush: handler }, 1_000);
+		await scheduler.drain({
+			socket_expiry: async () => null,
+			blob_io: async () => null,
+			blob_gc: async () => null,
+			health_summary_flush: handler,
+		}, 1_000);
 		expect(handler).toHaveBeenCalledTimes(16);
 		expect(await armed()).toBe(true);
 		expect(handle.exec("SELECT due_at FROM maintenance_jobs").one()).toEqual({ due_at: 1_000 });
@@ -118,15 +126,14 @@ describe.each(["cloudflare", "node"] as const)("%s durable maintenance", (runtim
 	});
 });
 
-it.each([30, 100])("fires a %i-day Node alarm once using bounded timers", async (days) => {
+it.each([30, 100])("fires a %i-day Bun alarm once using bounded timers", async (days) => {
 	const { handle } = await createSqliteCoordinator();
 	const due = vi.fn(async () => {});
-	const scheduler = new NodeMaintenanceScheduler(handle, due);
+	const scheduler = new BunMaintenanceScheduler(handle, due);
 	cleanups.push(() => scheduler.dispose());
 	const delay = days * 24 * 60 * 60 * 1_000;
 	const maxTimeout = 2_147_483_647;
 	const timer = vi.spyOn(globalThis, "setTimeout");
-	cleanups.push(() => timer.mockRestore());
 	await scheduler.defer("health_summary_flush", Date.now() + delay);
 
 	let remaining = delay;
@@ -146,10 +153,10 @@ it.each([30, 100])("fires a %i-day Node alarm once using bounded timers", async 
 	expect(vi.getTimerCount()).toBe(0);
 });
 
-it("keeps Node alarm retries earlier than jobs and disposes timers without losing work", async () => {
+it("keeps Bun alarm retries earlier than jobs and disposes timers without losing work", async () => {
 	const { handle } = await createSqliteCoordinator();
 	const due = vi.fn(async () => {});
-	const scheduler = new NodeMaintenanceScheduler(handle, due);
+	const scheduler = new BunMaintenanceScheduler(handle, due);
 	cleanups.push(() => scheduler.dispose());
 	await scheduler.defer("health_summary_flush", 10_000);
 	scheduler.retryAfter(500);
@@ -161,7 +168,7 @@ it("keeps Node alarm retries earlier than jobs and disposes timers without losin
 	scheduler.dispose();
 	expect(vi.getTimerCount()).toBe(0);
 	expect(handle.exec("SELECT due_at FROM maintenance_jobs").one()).toEqual({ due_at: 10_000 });
-	const restarted = new NodeMaintenanceScheduler(handle, due);
+	const restarted = new BunMaintenanceScheduler(handle, due);
 	cleanups.push(() => restarted.dispose());
 	await restarted.ensureArmed();
 	await vi.advanceTimersByTimeAsync(8_500);

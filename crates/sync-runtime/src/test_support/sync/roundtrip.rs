@@ -21,14 +21,13 @@ use super::*;
 use crate::{
     SyncRuntime, coordinator,
     crypto::Cipher,
-    local::Stat,
     operations::{self, PullMode, Runtime},
     push::{self, adapter, workspace},
     reconcile,
-    store::Op,
     test_support::TestCrypto,
 };
 use std::rc::Rc;
+use sync_vault_store::{Op, Stat};
 use zeroize::Zeroizing;
 
 pub(super) struct Identity {
@@ -180,7 +179,25 @@ impl Remote {
     }
 }
 
+impl crate::application::pull::PullStore for Rc<Vault> {
+    async fn markers(&self) -> Result<Vec<Marker>> {
+        self.as_ref().markers().await
+    }
+    async fn lookup(&self, ids: &[String]) -> Result<Vec<Option<Marker>>> {
+        self.as_ref().lookup_markers(ids).await
+    }
+    async fn save(&self, files: &[Marker]) -> Result<()> {
+        self.as_ref().save_markers(files).await
+    }
+    async fn remove(&self, ids: &[String]) -> Result<()> {
+        self.as_ref().remove_markers(ids).await
+    }
+}
+
 impl crate::SessionStore for Rc<Vault> {
+    async fn has_write_journals(&self) -> Result<bool> {
+        Ok(!self.disk.journals.borrow().is_empty())
+    }
     async fn checkpoint(&self, cursor: u64) -> Result<()> {
         self.as_ref().checkpoint(cursor).await
     }
@@ -196,7 +213,7 @@ impl crate::SessionStore for Rc<Vault> {
     fn changed() -> String {
         crate::scheduler::SESSION_STORE_CHANGED.into()
     }
-    fn tables(&self) -> &impl crate::store::Tables<Error: Into<String>> {
+    fn tables(&self) -> &impl sync_vault_store::Tables<Error: Into<String>> {
         self.disk.tables()
     }
     fn missing() -> String {
@@ -349,7 +366,7 @@ impl Device {
                 &self,
                 self.engine.attachment()?,
                 adapter::Batch {
-                    limit: self.live.limit.get().unwrap_or(1_000_000),
+                    protocol: crate::realtime::SyncProtocol::V2,
                     report: &|progress| {
                         if let Some(log) = &self.upload_log {
                             log.progress.borrow_mut().push(progress);
