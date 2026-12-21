@@ -1,6 +1,6 @@
-//! A file joins only after its source check and durable Committing CAS.
-//! Never wait for a sibling's disk, journal or network I/O before sending
-//! an already verified mutation.
+//! A file joins only after its source check and durable dispatch CAS.
+//! Transfers retain their byte grant. Metadata-only changes release it
+//! while the socket is busy and reacquire it before verifying the receipt.
 use super::*;
 use crate::realtime::V3Proof;
 use std::collections::HashSet;
@@ -11,7 +11,8 @@ use sync_content::v3::{OVERHEAD, SealedRevision};
 const LIMIT: Limit = Limit {
     items: 100,
     bytes: 512 * 1024 - 1024,
-    coalesce_in_flight: false,
+    coalesce_at: 0,
+    max_active: 8,
 };
 
 type Decision = Result<u64, ServerRejection>;
@@ -20,6 +21,8 @@ struct Ready {
     mutation: Id,
     sealed: SealedRevision,
     path: String,
+    // Renames must authorize both names. A deletion has only a source.
+    source: Option<String>,
     created_at: f64,
 }
 
@@ -28,16 +31,34 @@ impl Ready {
         V3Mutation::new(
             self.mutation,
             &self.sealed,
-            V3Proof::Transfer(self.mutation),
+            if self.source.is_some() {
+                V3Proof::MetadataOnly
+            } else {
+                V3Proof::Transfer(self.mutation)
+            },
         )
     }
 }
 
-pub(in crate::application::blocks) struct Commits<E>(Collector<Ready, Decision, E>);
+pub(in crate::application::blocks) struct Commits<E> {
+    collector: Collector<Ready, Decision, E>,
+}
 
 impl<E> Default for Commits<E> {
     fn default() -> Self {
-        Self(Default::default())
+        Self {
+            collector: Default::default(),
+        }
+    }
+}
+
+impl<E> Commits<E> {
+    pub(super) fn waiting(&self) -> usize {
+        self.collector.waiting()
+    }
+
+    pub(super) fn flush_tail(&self) {
+        self.collector.flush_tail();
     }
 }
 
@@ -55,7 +76,16 @@ impl<E: Clone> Commits<E> {
         let revision = sealed.revision();
         let invalid = || H::invalid("Invalid commit journal");
         let pending = journal.dirty.as_ref().ok_or_else(invalid)?;
-        if !journal.committing()
+        let metadata = pending
+            .v3
+            .as_deref()
+            .is_some_and(|v| dispatch::metadata_only(journal, v));
+        let dispatched = if metadata {
+            !pending.queued_block() && pending.upload_attempt().is_none()
+        } else {
+            journal.committing()
+        };
+        if !dispatched
             || journal.upload_id() != Ok(id)
             || journal.entry_id != revision.entry_id.to_string()
             || journal.base.revision + 1 != revision.revision
@@ -63,6 +93,11 @@ impl<E: Clone> Commits<E> {
         {
             return Err(invalid());
         }
+        let source = if metadata {
+            Some(journal.base.path.clone().ok_or_else(invalid)?)
+        } else {
+            None
+        };
         let item = Ready {
             mutation: id,
             sealed,
@@ -70,18 +105,32 @@ impl<E: Clone> Commits<E> {
             path: journal
                 .local
                 .as_ref()
-                .and_then(|l| l.path.clone())
-                .ok_or_else(invalid)?,
+                .and_then(|l| l.path.as_ref())
+                .or(source.as_ref())
+                .ok_or_else(invalid)?
+                .clone(),
+            source,
         };
         let bytes = serde_json::to_vec(&item.request().map_err(H::invalid)?)
             .map_err(|_| H::invalid("Invalid commit item"))?
             .len()
             + 1;
-        self.0
+        // Only compact transfers replace preparation work. The independent
+        // metadata lane never holds back a short final dispatch.
+        let prepared = blocks.pipeline.as_ref().and_then(|p| p.transfer_slot());
+        let limit = if prepared.is_some() && !metadata {
+            Limit {
+                coalesce_at: LIMIT.items,
+                ..LIMIT
+            }
+        } else {
+            LIMIT
+        };
+        self.collector
             .run(
                 item,
                 bytes,
-                LIMIT,
+                limit,
                 H::invalid,
                 blocks.host.batch_turn(),
                 async |items| blocks.commit_group(items).await,
@@ -91,6 +140,15 @@ impl<E: Clone> Commits<E> {
 }
 
 impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
+    pub(in crate::application::blocks) fn metadata_commits(&self) -> Option<&Commits<H::Error>> {
+        self.host.stages()?;
+        Some(&self.batches.as_ref()?.metadata)
+    }
+
+    pub(in crate::application::blocks) fn waiting_metadata(&self) -> usize {
+        self.batches.as_ref().map_or(0, |b| b.metadata.waiting())
+    }
+
     pub(in crate::application::blocks) fn commit_queue(
         &self,
         target: &File,
@@ -114,6 +172,11 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
         let mut entries = HashSet::new();
         let mut requests = Vec::with_capacity(items.len());
         for item in &items {
+            if let Some(source) = &item.source
+                && source != &item.path
+            {
+                self.check(source, true)?;
+            }
             self.check(&item.path, true)?;
             if !self.receipt_valid(item.created_at) {
                 return Err(H::invalid("Reconcile the pending upload revision"));

@@ -56,7 +56,16 @@ fn journal_quota_defers_only_the_manifest() {
 }
 
 #[test]
-fn a_note_commits_between_manifest_blocks_in_the_same_push() {
+fn a_new_note_can_commit_before_the_first_manifest_block() {
+    assert_eq!(blocks_before_note(false), 0);
+}
+
+#[test]
+fn a_note_resuming_planning_commits_between_manifest_blocks_in_the_same_push() {
+    assert_eq!(blocks_before_note(true), 1);
+}
+
+fn blocks_before_note(resume: bool) -> usize {
     let server = Rc::default();
     let client = mobile(&server);
     client.0.cursor.set(32);
@@ -75,6 +84,18 @@ fn a_note_commits_between_manifest_blocks_in_the_same_push() {
         .unwrap();
         block_on(client.blocks().write_block(draft)).unwrap();
     }
+    if resume {
+        // An interrupted plan still needs the ordinary planning pass.
+        let note = client.0.tables.get(&id(3).to_string()).unwrap().state();
+        block_on(client.blocks().start_plan(
+            id(3),
+            NOTE,
+            FileDigest::of(b"note"),
+            Some(note),
+            true,
+        ))
+        .unwrap();
+    }
     server.http_ms.set(7);
     let queue = client.queue();
     let mut push = Box::pin(queue.push(vec![id(2).to_string(), id(3).to_string()], || false));
@@ -87,7 +108,6 @@ fn a_note_commits_between_manifest_blocks_in_the_same_push() {
     let result = run_ready(push).unwrap();
     assert_eq!(result.mutations_pushed, 2);
     assert_eq!(*server.commits.borrow(), [json!(id(3)), json!(id(2))]);
-    assert_eq!(server.blocks_at_note.get(), 1);
     assert_eq!(client.0.cursor.get(), 33);
     let timing = client.budget().metrics().unwrap().stage_timings.unwrap();
     assert!(timing.disk.wait_ms >= 11.);
@@ -96,6 +116,7 @@ fn a_note_commits_between_manifest_blocks_in_the_same_push() {
     assert!(timing.http.calls >= 6);
     assert_eq!(timing.http.service_ms, timing.http.calls as f64 * 7.);
     idle(&client);
+    server.blocks_at_note.get()
 }
 
 #[test]
@@ -671,6 +692,167 @@ fn note_page(server: &Rc<Server>, last: u32) {
     server.pages.borrow_mut()[0]["entries"] = json!(entries);
 }
 
+fn two_note_pages(server: &Rc<Server>) {
+    note_page(server, 103);
+    let mut pages = server.pages.borrow_mut();
+    let first = &mut pages[0];
+    let mut tail = first["entries"].as_array_mut().unwrap().split_off(100);
+    // The last sequence of the first page also owns a row on the next.
+    tail[0]["updatedSeq"] = json!(101);
+    first["hasMore"] = json!(true);
+    first["nextAfter"] = json!({"updatedSeq": 101, "entryId": id(101)});
+    pages.push_back(json!({"targetCursor":103,"hasMore":false,"entries":tail}));
+}
+
+#[test]
+fn a_large_page_can_pause_for_saves_after_a_durable_prefix() {
+    use crate::{
+        memory::ResourceProfile,
+        scheduler::{Action, Work},
+    };
+    let server = Rc::default();
+    note_page(&server, 501);
+    {
+        let mut pages = server.pages.borrow_mut();
+        let page = &mut pages[0];
+        let mut tail = page["entries"].as_array_mut().unwrap().split_off(100);
+        // Sharing the sequence across the checkpoint must not skip a row.
+        tail[100]["updatedSeq"] = json!(201);
+        page["hasMore"] = json!(true);
+        page["nextAfter"] = json!({"updatedSeq":101,"entryId":id(101)});
+        pages.push_back(json!({"targetCursor":501,"hasMore":false,"entries":tail}));
+    }
+    server.batch_get.set(true);
+    let budget = ByteBudget::adaptive(
+        ResourceProfile::ObsidianDesktop,
+        None,
+        Default::default(),
+        Default::default(),
+        str::to_owned,
+    )
+    .unwrap();
+    let reader = Client::with_budget(&server, budget);
+    let mut schedule = Schedule::default();
+    schedule.start().unwrap();
+    schedule.queue(Work::Pull);
+    assert_eq!(
+        schedule.begin_batch(schedule.status().generation),
+        Some(Action::Pull)
+    );
+    let schedule = RefCell::new(schedule);
+    let report = |progress: crate::Progress| {
+        if progress.completed_entries == 125 {
+            schedule.borrow_mut().saved(PATH);
+        }
+        Ok(())
+    };
+    let mut queue = reader.queue();
+    queue.blocks.batches = Some(Default::default());
+    queue.report = &report;
+    queue.schedule = Some(&schedule);
+    run_ready(queue.pull(None)).unwrap();
+    assert_eq!(server.requests.borrow()[0]["limit"], 100);
+    assert_eq!(server.requests.borrow()[1]["limit"], 500);
+    assert!(schedule.borrow().pull_paused());
+    assert_eq!(reader.0.cursor.get(), 200);
+    let files = reader.writer().files.borrow();
+    assert!((200..500).contains(&files.len()));
+    for n in 2..=201 {
+        assert_eq!(files[&format!("notes/{n}.md")], b"ok");
+    }
+    idle(&reader);
+}
+
+#[test]
+fn interrupted_pull_restarts_before_the_split_sequence_and_reuses_installed_notes() {
+    let server = Rc::default();
+    two_note_pages(&server);
+    let mut resume = server.pages.borrow()[1].clone();
+    let boundary = server.pages.borrow()[0]["entries"][99].clone();
+    resume["entries"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, boundary);
+    server.pages.borrow_mut()[1]["targetCursor"] = json!(104);
+    let reader = mobile(&server);
+    assert_eq!(
+        run_ready(reader.queue().pull(None)),
+        Err("Invalid v3 entry snapshot".into())
+    );
+    assert_eq!(reader.0.cursor.get(), 100);
+    assert_eq!(server.gets.get(), 100);
+    assert_eq!(reader.writer().files.borrow().len(), 100);
+    assert_eq!(server.requests.borrow()[1]["sinceCursor"], 0);
+    assert_eq!(server.requests.borrow()[1]["targetCursor"], 103);
+
+    server.pages.borrow_mut().push_back(resume);
+    run_ready(reader.queue().pull(None)).unwrap();
+    assert_eq!(server.requests.borrow()[2]["sinceCursor"], 100);
+    assert_eq!(reader.0.cursor.get(), 103);
+    assert_eq!(server.gets.get(), 102);
+    let files = reader.writer().files.borrow();
+    assert_eq!(files.len(), 102);
+    for n in 2..=103 {
+        assert_eq!(files[&format!("notes/{n}.md")], b"ok");
+    }
+    idle(&reader);
+}
+
+#[test]
+fn a_save_after_page_planning_invalidates_an_absent_row() {
+    let server = Rc::default();
+    note_page(&server, 101);
+    let reader = mobile(&server);
+    let saved = Cell::new(false);
+    let path = "notes/101.md";
+    let report = |progress: crate::Progress| {
+        if progress.completed_entries == 1 && !saved.replace(true) {
+            let resources = Resources {
+                entries: vec![id(101).to_string()],
+                paths: vec![path.to_owned()],
+            };
+            let _guard = block_on(reader.0.coordinator.acquire(&resources, &[])).unwrap();
+            reader.edit_at(id(101), path, b"local save");
+        }
+        Ok(())
+    };
+    let mut queue = reader.queue();
+    queue.report = &report;
+    queue.read_only = true;
+    assert_eq!(
+        run_ready(queue.pull(None)),
+        Err(crate::application::runtime::PENDING_CHANGES.to_owned())
+    );
+    assert!(saved.get());
+    assert_eq!(reader.writer().files.borrow()[path], b"local save");
+    assert!(reader.0.tables.get(&id(101).to_string()).unwrap().dirty);
+    assert_eq!(reader.0.cursor.get(), 0);
+    idle(&reader);
+}
+
+#[test]
+fn prefetch_only_lists_one_page_and_cannot_checkpoint_an_unfinished_install() {
+    let server = Rc::default();
+    two_note_pages(&server);
+    server.batch_get.set(true);
+    server.get_fault.set(Some("stall"));
+    let reader = mobile(&server);
+    let mut queue = reader.queue();
+    queue.blocks.batches = Some(Default::default());
+    let mut pull = Box::pin(queue.pull(None));
+    for _ in 0..2 {
+        assert!(pull.as_mut().now_or_never().is_none());
+    }
+    assert_eq!(server.requests.borrow().len(), 2);
+    assert!(!server.get_batches.borrow().is_empty());
+    assert!(!reader.writer().files.borrow().contains_key("notes/102.md"));
+    reader.stages().unwrap().invalidate();
+    assert!(run_ready(pull).is_err());
+    assert_eq!(reader.0.cursor.get(), 0);
+    drop(server.late_body.take());
+    idle(&reader);
+}
+
 #[test]
 fn first_download_groups_verified_notes_with_one_http_per_request() {
     for enabled in [false, true] {
@@ -755,10 +937,7 @@ fn cancelled_download_keeps_every_contributing_buffer_until_the_host_finishes() 
     let mut queue = reader.queue();
     queue.blocks.batches = Some(Default::default());
     let mut pull = Box::pin(queue.pull(None));
-    // Offers yield once to the other file before starting HTTP.
-    for _ in 0..2 {
-        assert!(pull.as_mut().now_or_never().is_none());
-    }
+    server.wait_for_body(pull.as_mut());
     assert_eq!(*server.get_batches.borrow(), [2]);
     reader.stages().unwrap().invalidate();
     assert!(run_ready(pull).is_err());

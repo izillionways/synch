@@ -35,7 +35,7 @@ pub struct Page {
     entries: Vec<Listed>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Listed {
     #[serde(deserialize_with = "crate::safe_integer")]
@@ -160,7 +160,10 @@ enum Window<'a, J, T> {
         waiting: &'a mut VecDeque<J>,
         may_start: &'a mut bool,
     },
-    Finished(T),
+    Finished(T, &'a mut bool),
+    // No immediately ready completion remains. Flush any follow-up reads
+    // before waiting for a slower peer or giving up the window's claims.
+    Flush,
 }
 
 pub(super) struct Queue<'a, H: Host, T, S> {
@@ -187,6 +190,18 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: SessionStore<Error = H::Error
         }
     }
 
+    // A V3 unfiltered listing allows 500 rows. Leave smaller budgets on
+    // short pages, and keep targeted lookups at the 100-ID protocol limit.
+    fn listing_window(&self) -> usize {
+        self.blocks
+            .host
+            .budget()
+            .resource_limits()
+            .map_or(PAGE, |limits| {
+                PAGE * (limits.bytes / (96 << 20)).clamp(1, 5) as usize
+            })
+    }
+
     fn snapshot_width(&self) -> usize {
         let host = &self.blocks.host;
         let budget = host.budget();
@@ -207,6 +222,25 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: SessionStore<Error = H::Error
         (self.check)()
     }
 
+    // Run only outside the guarded transfer and its path locks. A cancelled
+    // scan must be retried before the next transfer on the same store.
+    async fn reconcile_receipts(
+        &self,
+        scan: impl AsyncFnOnce() -> Result<(), H::Error>,
+    ) -> Result<bool, H::Error> {
+        if self.read_only {
+            return Ok(false);
+        }
+        self.blocks
+            .coordinator
+            .rescan_if_needed(async || {
+                self.check()?;
+                scan().await?;
+                self.check()
+            })
+            .await
+    }
+
     // Dropping a future does not cancel a host copy or commit. On error,
     // keep the locks of started operations until they settle, without
     // starting queued peers or reporting progress past the failure.
@@ -219,25 +253,25 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: SessionStore<Error = H::Error
         mut observe: impl AsyncFnMut(Window<'_, J, F::Output>) -> Result<(), H::Error>,
     ) -> Result<(), H::Error> {
         let mut active = FuturesUnordered::new();
-        let budget = self.blocks.host.budget();
         let limit = pending.len();
+        let mut foreground = false;
+        let mut flush = false;
         let result = async {
             loop {
                 // The final acknowledgement can expose a new save. Give it
                 // one admission check before releasing this window's claims.
                 while !stop.get() && (!pending.is_empty() || !active.is_empty() || saves.is_some())
                 {
-                    let targets = budget.scheduling_targets();
-                    let width =
-                        targets.map_or(limit, |t| t.file_window().min(PAGE as u64) as usize);
+                    let window = self.blocks.preparation_window();
+                    let width = window.unwrap_or(limit) + self.blocks.waiting_metadata();
                     // Attachments waiting for bulk grants can fill the window
                     // while protected capacity is idle. Allow one foreground
                     // offer to reach admission. Every resource limit still applies.
-                    let mut may_start = active.len() < width;
-                    if !may_start && (active.len() > width || saves.is_none() || targets.is_none())
-                    {
+                    let extra = active.len() >= width;
+                    if extra && (saves.is_none() || window.is_none() || foreground) {
                         break;
                     }
+                    let mut may_start = !extra;
                     self.check()?;
                     observe(Window::Admitting {
                         waiting: &mut pending,
@@ -251,10 +285,12 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: SessionStore<Error = H::Error
                         break;
                     };
                     if !stop.get() {
-                        active.push(start(job));
+                        foreground |= extra;
+                        let work = start(job);
+                        active.push(async move { (extra, work.await) });
                     }
                 }
-                if active.is_empty() {
+                if active.is_empty() && !flush {
                     return Ok(());
                 }
                 let item = std::future::poll_fn(|cx| {
@@ -262,11 +298,38 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: SessionStore<Error = H::Error
                     if !stop.get() && saves.is_some_and(|signal| signal.changed(cx.waker())) {
                         return Poll::Ready(None);
                     }
-                    active.poll_next_unpin(cx)
+                    let waiting = || {
+                        self.blocks.waiting_metadata()
+                            + self.blocks.preparation_window().unwrap_or(0)
+                    };
+                    let before = waiting();
+                    let next = active.poll_next_unpin(cx);
+                    if next.is_pending()
+                        && pending.is_empty()
+                        && let Some(batches) = &self.blocks.batches
+                    {
+                        batches.flush_tail(active.len());
+                    }
+                    if next.is_pending()
+                        && (flush || (!stop.get() && !pending.is_empty() && waiting() > before))
+                    {
+                        // A file joined a batch without a job finishing.
+                        return Poll::Ready(None);
+                    }
+                    next
                 })
                 .await;
-                let Some(item) = item else { continue };
-                observe(Window::Finished(item)).await?;
+                let Some((extra, item)) = item else {
+                    if flush {
+                        observe(Window::Flush).await?;
+                        flush = false;
+                    }
+                    continue;
+                };
+                if extra {
+                    foreground = false;
+                }
+                observe(Window::Finished(item, &mut flush)).await?;
             }
         }
         .await;
@@ -299,7 +362,7 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: SessionStore<Error = H::Error
 }
 
 #[derive(Default)]
-pub(super) struct Paths(Vec<String>);
+pub(super) struct Paths(std::collections::BTreeSet<String>);
 
 impl Paths {
     pub(super) fn overlap(a: &str, b: &str) -> bool {
@@ -312,11 +375,22 @@ impl Paths {
 
     pub(super) fn add(&mut self, path: &str) -> bool {
         let key = rules::path_alias_key(path);
-        if self.0.iter().any(|p| Self::overlap(p, &key)) {
+        if key
+            .match_indices('/')
+            .any(|(i, _)| self.0.contains(&key[..i]))
+        {
             return false;
         }
-        self.0.push(key);
-        true
+        let prefix = format!("{key}/");
+        if self
+            .0
+            .range(prefix..)
+            .next()
+            .is_some_and(|p| Self::overlap(p, &key))
+        {
+            return false;
+        }
+        self.0.insert(key)
     }
 }
 
@@ -324,6 +398,24 @@ impl Paths {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn aliases_ancestors_and_descendants_conflict_in_either_order() {
+        for (a, b) in [
+            ("notes", "Notes/file.md"),
+            ("notes/file.md", "Notes/FILE.md"),
+            ("a/b", "a/b/c/d"),
+            ("é", "e\u{301}/a.md"),
+        ] {
+            for (first, second) in [(a, b), (b, a)] {
+                let mut paths = Paths::default();
+                assert!(paths.add(first));
+                assert!(paths.add("notes-other"));
+                assert!(paths.add("notes.txt"));
+                assert!(!paths.add(second));
+            }
+        }
+    }
 
     #[test]
     fn continuation_must_match_the_last_entry_and_keep_the_original_snapshot() {

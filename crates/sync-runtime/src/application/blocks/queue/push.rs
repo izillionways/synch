@@ -23,15 +23,72 @@ fn independent_path(state: &StateRow) -> Option<&str> {
     .then_some(path)
 }
 
+// Only gather extra local pages for independent V3 edits. The last
+// page alone may require legacy lookups, each capped at PAGE entries.
+fn batch_candidate(state: &StateRow) -> bool {
+    fresh_metadata(state)
+        || independent_path(state).is_some()
+            && state
+                .dirty
+                .as_ref()
+                .and_then(|p| p.v3.as_ref()?.length)
+                .is_some_and(|n| n <= pricing::BATCH_BYTES && upload::direct_create(state, n))
+}
+
+fn pending_page(skip: &HashSet<String>) -> Lookup {
+    Lookup::Pending {
+        limit: Some(PAGE as u32),
+        exclude: skip.iter().cloned().collect(),
+    }
+}
+
+fn fresh_metadata(state: &StateRow) -> bool {
+    state.dirty.as_ref().is_some_and(|p| {
+        p.queued_block()
+            && p.v3
+                .as_deref()
+                .is_some_and(|v| dispatch::metadata_only(state, v))
+    })
+}
+
+impl WindowPaths {
+    fn claim(&mut self, state: &StateRow, allow_metadata: bool) -> bool {
+        if let Some(name) = independent_path(state) {
+            return self.claimed.add(name);
+        }
+        if !allow_metadata || !fresh_metadata(state) {
+            return false;
+        }
+        let Some(source) = state.base.path.as_deref() else {
+            return false;
+        };
+        if !self.claimed.add(source) {
+            return false;
+        }
+        if let Some(to) = state.local.as_ref().and_then(|l| l.path.as_deref())
+            && !self.claimed.add(to)
+        {
+            self.claimed.0.remove(&rules::path_alias_key(source));
+            return false;
+        }
+        true
+    }
+}
+
 impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> Queue<'_, H, T, S> {
-    pub(in crate::application::blocks) async fn push(
+    pub(in crate::application::blocks) async fn push_with_scan(
         &self,
         priority: Vec<String>,
         should_yield: impl Fn() -> bool,
+        scan: impl AsyncFn() -> Result<(), H::Error>,
     ) -> Result<PushResult, H::Error> {
-        self.blocks
+        self.reconcile_receipts(&scan).await?;
+        let mut result = self
+            .blocks
             .guarded(self.push_inner(priority, should_yield))
-            .await
+            .await?;
+        result.has_more |= self.reconcile_receipts(scan).await?;
+        Ok(result)
     }
 
     async fn push_inner(
@@ -75,11 +132,7 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> 
                     result.has_more = true;
                     break;
                 }
-                let exclude = skip.iter().cloned().collect();
-                lookups.push(Lookup::Pending {
-                    limit: Some(PAGE as u32),
-                    exclude,
-                });
+                lookups.push(pending_page(&skip));
             }
             let Some(mut edits) = self.pending(&lookups, &mut skip, &mut claims).await? else {
                 if regular {
@@ -87,10 +140,6 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> 
                 }
                 continue;
             };
-            if should_yield() {
-                result.has_more = true;
-                break;
-            }
             if paused {
                 // Encrypted paths on later pages can still own a new name.
                 // Only update the installed owner at its existing path.
@@ -109,8 +158,34 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> 
                             .is_some_and(|l| l.path.is_some() && l.path == state.base.path)
                 });
             }
+            let metadata = self.blocks.metadata_commits().is_some();
+            if regular && metadata {
+                for page in 1..self.listing_window() / PAGE {
+                    if edits.len() != page * PAGE
+                        || !edits[(page - 1) * PAGE..].iter().all(batch_candidate)
+                        || should_yield()
+                        || self.schedule.is_some_and(|s| s.borrow().has_saves())
+                    {
+                        break;
+                    }
+                    self.check()?;
+                    let lookup = pending_page(&skip);
+                    let Some(more) = self.pending(&[lookup], &mut skip, &mut claims).await? else {
+                        break;
+                    };
+                    edits.extend(more);
+                }
+            }
+            if should_yield() {
+                result.has_more = true;
+                break;
+            }
             let mut heads = self.legacy_heads(&edits, cursor).await?;
-            let limit = self.group_limit();
+            let limit = if metadata {
+                self.group_limit().max(edits.len())
+            } else {
+                self.group_limit()
+            };
             let parallel = limit > 1;
             let mut remaining = VecDeque::from(edits);
             let stop = std::cell::Cell::new(false);
@@ -121,8 +196,7 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> 
                 while jobs.len() < limit
                     && let Some(state) = remaining.front()
                 {
-                    let independent =
-                        independent_path(state).is_some_and(|name| paths.claimed.add(name));
+                    let independent = paths.claim(state, metadata);
                     if !independent && !jobs.is_empty() {
                         break;
                     }
@@ -156,10 +230,28 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> 
                     .schedule
                     .filter(|_| regular && parallel && !paths.claimed.0.is_empty())
                     .map(|s| s.borrow_mut().watch_saves());
+                let mut published = Vec::new();
                 self.run_window(&stop, signal.as_deref(), jobs, start, async |event| {
                     self.check()?;
-                    let (p, path, completed) = match event {
-                        Window::Finished(item) => item,
+                    // A save hint can arrive while the original commit is
+                    // in flight. Resolve its ownership before promotion.
+                    if !published.is_empty()
+                        && (matches!(event, Window::Flush)
+                            || published.len() == PAGE
+                            || self.schedule.is_some_and(|s| s.borrow().has_saves()))
+                    {
+                        result.has_more |= self
+                            .recheck_publications(
+                                &mut published,
+                                &mut skip,
+                                &mut paths,
+                                signal.is_some(),
+                            )
+                            .await?;
+                    }
+                    let ((p, path, completed), flush) = match event {
+                        Window::Flush => return Ok(()),
+                        Window::Finished(item, flush) => (item, flush),
                         Window::Admitting { waiting, may_start } => {
                             if self.blocks.quota_exceeded() {
                                 result.stop_reason = Some(StopReason::StorageQuotaExceeded);
@@ -252,28 +344,8 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> 
                     result.files_deleted += usize::from(op == Operation::Delete);
                     progress.completed_entries += 1;
                     (self.report)(progress)?;
-                    // An edit during acknowledgement may have queued another revision.
-                    let pending = store::by_id(self.blocks.tables, p.entry_id.clone())
-                        .await
-                        .map_err(Into::into)?
-                        .is_some_and(|r| r.has_pending());
-                    if pending {
-                        result.has_more = true;
-                    } else {
-                        // Only unresolved entries must be excluded from subsequent pages.
-                        skip.remove(&p.entry_id);
-                    }
-                    if signal.is_some()
-                        && let Some(schedule) = self.schedule
-                        && let Some(path) = path.filter(|name| rules::is_markdown(name))
-                    {
-                        // A save hint may have arrived and been consumed while
-                        // the original commit was still in flight.
-                        if pending {
-                            schedule.borrow_mut().saved(&path);
-                        }
-                        paths.published.insert(p.entry_id, path);
-                    }
+                    published.push((p.entry_id, path));
+                    *flush = true;
                     Ok(())
                 })
                 .await?;
@@ -292,6 +364,48 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> 
         progress.total_known = !result.has_more;
         (self.report)(progress)?;
         Ok(result)
+    }
+
+    // Re-read after reporting progress. A late save during acknowledgement
+    // can already have queued a successor. Only unresolved entries remain
+    // excluded from the next local page.
+    async fn recheck_publications(
+        &self,
+        published: &mut Vec<(String, Option<String>)>,
+        skip: &mut HashSet<String>,
+        paths: &mut WindowPaths,
+        live_saves: bool,
+    ) -> Result<bool, H::Error> {
+        let ids: Vec<_> = published
+            .iter()
+            .map(|(id, _)| Lookup::Id(id.clone()))
+            .collect();
+        let rows = store::read_checked(self.blocks.tables, &ids)
+            .await
+            .map_err(Into::into)?;
+        self.check()?;
+        let mut pending = false;
+        for ((id, path), mut records) in published.drain(..).zip(rows) {
+            let record = records.pop();
+            if !records.is_empty() || record.as_ref().is_some_and(|r| r.entry_id != id) {
+                return Err(H::invalid("Mismatched published entry"));
+            }
+            let queued = record.is_some_and(|r| r.has_pending());
+            if !queued {
+                skip.remove(&id);
+            }
+            pending |= queued;
+            if live_saves
+                && let Some(schedule) = self.schedule
+                && let Some(path) = path.filter(|name| rules::is_markdown(name))
+            {
+                if queued {
+                    schedule.borrow_mut().saved(&path);
+                }
+                paths.published.insert(id, path);
+            }
+        }
+        Ok(pending)
     }
 
     async fn promote_saves(
@@ -462,7 +576,8 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>, S: PullStore<Error = H::Error>> 
                 let cost = if rename {
                     self.blocks.verification_cost(path, length)
                 } else {
-                    self.blocks.upload_cost(path, length)
+                    self.blocks
+                        .attempt_cost(path, length, upload::direct_create(&state, length))
                 };
                 if cost.is_none() {
                     continue;

@@ -11,6 +11,7 @@ use std::{
 
 struct Slot<J, T, E> {
     cost: usize,
+    flush: Cell<bool>,
     input: Cell<Option<J>>,
     output: Cell<Option<Result<T, E>>>,
     waiter: Cell<Option<Waker>>,
@@ -21,6 +22,7 @@ type Ticket<J, T, E> = Rc<Slot<J, T, E>>;
 pub(super) struct Collector<J, T, E> {
     ready: RefCell<VecDeque<Ticket<J, T, E>>>,
     active: Cell<usize>,
+    waiting: Cell<usize>,
 }
 
 impl<J, T, E> Default for Collector<J, T, E> {
@@ -28,6 +30,7 @@ impl<J, T, E> Default for Collector<J, T, E> {
         Self {
             ready: RefCell::default(),
             active: Cell::new(0),
+            waiting: Cell::new(0),
         }
     }
 }
@@ -35,10 +38,11 @@ impl<J, T, E> Default for Collector<J, T, E> {
 #[derive(Clone, Copy)]
 pub(super) struct Limit {
     pub items: usize,
+    pub max_active: usize,
     pub bytes: usize,
-    // Only ciphertext requests may wait for an earlier response. A checked
-    // commit must leave as soon as the runnable peers have had a turn.
-    pub coalesce_in_flight: bool,
+    // Flush immediately below two in-flight requests. Zero disables
+    // coalescing regardless of the number of requests in flight.
+    pub coalesce_at: usize,
 }
 
 struct Waiting<'a, J, T, E> {
@@ -48,6 +52,7 @@ struct Waiting<'a, J, T, E> {
 
 impl<J, T, E> Drop for Waiting<'_, J, T, E> {
     fn drop(&mut self) {
+        self.pool.waiting.set(self.pool.waiting.get() - 1);
         // Remove a cancelled offer before another leader can take it.
         if self.slot.input.take().is_some() {
             self.pool
@@ -89,6 +94,24 @@ enum Turn<J, T, E> {
 }
 
 impl<J, T, E> Collector<J, T, E> {
+    // Include every caller until it consumes a reply or is cancelled,
+    // even after the leader has removed the group from the ready list.
+    pub(super) fn waiting(&self) -> usize {
+        self.waiting.get()
+    }
+
+    pub(super) fn flush_tail(&self) {
+        let waker = self.ready.borrow().front().and_then(|slot| {
+            if slot.flush.replace(true) {
+                return None;
+            }
+            slot.waiter.take()
+        });
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
     fn notify(&self) {
         let waker = self.ready.borrow().front().and_then(|p| p.waiter.take());
         if let Some(waker) = waker {
@@ -108,13 +131,15 @@ impl<J, T, E> Collector<J, T, E> {
     where
         E: Clone,
     {
-        if cost > limit.bytes || limit.items == 0 {
+        if cost > limit.bytes || limit.items == 0 || limit.max_active == 0 {
             return Err(invalid("Invalid batch item"));
         }
+        self.waiting.set(self.waiting.get() + 1);
         let waiting = Waiting {
             pool: self,
             slot: Rc::new(Slot {
                 cost,
+                flush: Cell::new(false),
                 input: Cell::new(Some(input)),
                 output: Cell::default(),
                 waiter: Cell::default(),
@@ -144,6 +169,10 @@ impl<J, T, E> Collector<J, T, E> {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
+            if self.active.get() >= limit.max_active {
+                slot.waiter.set(Some(cx.waker().clone()));
+                return Poll::Pending;
+            }
             let mut left = limit.bytes;
             let mut count = 0;
             for item in ready.iter().take(limit.items) {
@@ -153,10 +182,10 @@ impl<J, T, E> Collector<J, T, E> {
                 left -= item.cost;
                 count += 1;
             }
-            if limit.coalesce_in_flight
-                && self.active.get() >= 2
+            if self.active.get() >= 2
+                && !slot.flush.get()
                 && count == ready.len()
-                && count < limit.items.min(8)
+                && count < limit.items.min(limit.coalesce_at)
             {
                 slot.waiter.set(Some(cx.waker().clone()));
                 return Poll::Pending;

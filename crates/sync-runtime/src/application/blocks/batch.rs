@@ -2,6 +2,7 @@
 //! borrow the HTTP permit of just one member for the actual request.
 mod collector;
 mod commit;
+mod journal;
 mod put;
 use super::*;
 use collector::{Collector, Limit};
@@ -16,6 +17,7 @@ struct Download<H: Host> {
 
 struct Lane<H: Host> {
     commits: commit::Commits<H::Error>,
+    upload_started: std::cell::Cell<bool>,
     uploads: Collector<put::Upload<H>, wire::Outcome, H::Error>,
     downloads: Collector<Download<H>, Option<Charged<H::Bytes>>, H::Error>,
 }
@@ -24,6 +26,7 @@ impl<H: Host> Default for Lane<H> {
     fn default() -> Self {
         Self {
             commits: Default::default(),
+            upload_started: Default::default(),
             uploads: Default::default(),
             downloads: Default::default(),
         }
@@ -32,6 +35,10 @@ impl<H: Host> Default for Lane<H> {
 
 pub(super) struct Batches<H: Host> {
     quota: std::cell::Cell<bool>,
+    // Per-drain preparation starts small until the first negotiated batch.
+    items: std::cell::Cell<u64>,
+    metadata: commit::Commits<H::Error>,
+    journal: journal::Journal<H::Error>,
     notes: Lane<H>,
     bulk_notes: Lane<H>,
     attachments: Lane<H>,
@@ -41,9 +48,36 @@ impl<H: Host> Default for Batches<H> {
     fn default() -> Self {
         Self {
             quota: Default::default(),
+            items: Default::default(),
+            metadata: Default::default(),
+            journal: Default::default(),
             notes: Default::default(),
             bulk_notes: Default::default(),
             attachments: Default::default(),
+        }
+    }
+}
+
+impl<H: Host> Batches<H> {
+    // Once every remaining job has joined a request, there is nothing
+    // left to coalesce. Dispatch a partial group alongside its peers.
+    pub(super) fn flush_tail(&self, active: usize) {
+        let lanes = [&self.notes, &self.bulk_notes, &self.attachments];
+        let waiting: usize = lanes
+            .iter()
+            .map(|lane| lane.uploads.waiting() + lane.downloads.waiting() + lane.commits.waiting())
+            .sum();
+        if waiting != active {
+            return;
+        }
+        // An upload can still supply another commit.
+        let uploads_done = lanes.iter().all(|lane| lane.uploads.waiting() == 0);
+        for lane in lanes {
+            lane.downloads.flush_tail();
+            lane.uploads.flush_tail();
+            if uploads_done {
+                lane.commits.flush_tail();
+            }
         }
     }
 }
@@ -53,12 +87,25 @@ impl From<Limits> for Limit {
         Self {
             items: limits.max_items(),
             bytes: limits.payload_limit(),
-            coalesce_in_flight: true,
+            coalesce_at: limits.max_items(),
+            max_active: usize::MAX,
         }
     }
 }
 
 impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
+    pub(super) fn preparation_window(&self) -> Option<usize> {
+        let budget = self.host.budget();
+        let mut window = budget.preparation_window()?;
+        if let Some(batches) = &self.batches {
+            let limit = budget
+                .scheduling_targets()?
+                .batch_window(batches.items.get());
+            window = window.min(limit);
+        }
+        Some(window as usize)
+    }
+
     pub(super) fn quota_exceeded(&self) -> bool {
         self.batches.as_ref().is_some_and(|b| b.quota.get())
     }
@@ -86,7 +133,13 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
             Direction::Get => capabilities.block_get_batch,
             Direction::Put => capabilities.block_put_batch,
         };
-        Ok(info.map(|server| Limits::new(direction, server, profile)))
+        let limits = info.map(|server| Limits::new(direction, server, profile));
+        if let Some(batches) = &self.batches {
+            batches
+                .items
+                .set(limits.map_or(1, |limit| limit.max_items() as u64));
+        }
+        Ok(limits)
     }
 
     async fn send_batch(
@@ -132,6 +185,7 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
                 grant: self.grant()?.clone(),
                 buffers,
             };
+            let _prepared = self.pipeline.as_ref().and_then(|p| p.transfer_slot());
             let result = lane
                 .downloads
                 .run(

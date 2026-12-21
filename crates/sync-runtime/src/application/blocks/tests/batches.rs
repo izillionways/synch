@@ -6,6 +6,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct Uploads {
     pub enabled: Cell<bool>,
+    limit: Cell<Option<usize>>,
     pub queries: Cell<usize>,
     stall_check: Cell<bool>,
     checking: Cell<Option<std::task::Waker>>,
@@ -17,6 +18,10 @@ pub(super) struct Uploads {
 }
 
 impl Uploads {
+    pub(super) fn max_items(&self) -> usize {
+        self.limit.get().unwrap_or(3)
+    }
+
     pub(super) async fn before_check(&self, path: &str) {
         if path == "batch/4.md" && !self.requests.borrow().is_empty() {
             std::future::poll_fn(|cx| {
@@ -51,7 +56,17 @@ impl Uploads {
                 .get(m["entryId"].as_str().unwrap())
                 .unwrap()
                 .state();
-            assert!(state.committing());
+            if m.get("transferId").is_some() {
+                assert!(state.committing());
+            } else {
+                let pending = state.dirty.as_ref().unwrap();
+                assert!(!pending.queued_block() && pending.upload_attempt().is_none());
+                assert!(super::super::dispatch::metadata_only(
+                    &state,
+                    pending.v3.as_deref().unwrap()
+                ));
+                assert_eq!(m["encryptedMetadata"], pending.encrypted_metadata);
+            }
             assert_eq!(m["mutationId"], state.upload_id().unwrap().to_string());
             let batch = client.commit(*item).await?;
             let accepted = json!({"status":"accepted","entryId":m["entryId"],"mutationId":m["mutationId"],
@@ -106,7 +121,7 @@ impl Uploads {
         assert!(self.enabled.get());
         assert_eq!(&frame[..4], b"SBT2");
         let count = u16::from_be_bytes(frame[4..6].try_into().unwrap()) as usize;
-        assert!((2..=3).contains(&count));
+        assert!((2..=self.max_items()).contains(&count));
         self.requests.borrow_mut().push(count);
         let mut offset = 6 + 108 * count;
         let fault = self.fault.take();
@@ -179,7 +194,15 @@ impl Uploads {
 }
 
 fn uploader(server: &Rc<Server>, count: u32) -> Client {
-    let client = Client::with_budget(server, pricing::mobile(64 << 20));
+    uploader_with_budget(server, count, pricing::mobile(64 << 20))
+}
+
+fn uploader_with_budget(
+    server: &Rc<Server>,
+    count: u32,
+    budget: ByteBudget<Vec<u8>, String>,
+) -> Client {
+    let client = Client::with_budget(server, budget);
     client.0.upload_limit.set(u32::MAX.into());
     client.0.cursor.set(32);
     server.batch_put.enabled.set(true);
@@ -222,6 +245,29 @@ fn fresh_blocks_commit_after_seal_or_identity_bound_receipt() {
         assert_eq!(server.puts.get(), 0);
         assert_eq!(client.budget().usage().reserved, 0.);
     }
+}
+
+#[test]
+fn compact_uploads_start_with_a_short_request_then_use_the_full_lane() {
+    let server = Rc::new(Server::default());
+    server.batch_put.limit.set(Some(16));
+    let budget = ByteBudget::for_sync(
+        crate::memory::ResourceProfile::ObsidianDesktop,
+        Default::default(),
+        str::to_owned,
+    )
+    .unwrap();
+    let client = uploader_with_budget(&server, 16, budget);
+    let result = run_ready(queue(&client).push(vec![], || false)).unwrap();
+    assert_eq!(result.mutations_pushed, 16);
+    let requests = server.batch_put.requests.borrow();
+    assert!(requests[0] <= 4, "{requests:?}");
+    assert!(requests[1..].iter().any(|&n| n > 4), "{requests:?}");
+    assert_eq!(
+        requests.iter().sum::<usize>() + server.puts.get() as usize,
+        16
+    );
+    assert!(client.budget().is_idle());
 }
 
 #[test]
@@ -326,12 +372,7 @@ fn stalled_batch_keeps_all_payloads_until_detached_io_exits() {
     server.batch_put.fault.set(Some("stall"));
     let queue = queue(&client);
     let mut work = Box::pin(queue.push(vec![], || false));
-    for _ in 0..4 {
-        assert!(work.as_mut().now_or_never().is_none());
-        if server.late_body.borrow().is_some() {
-            break;
-        }
-    }
+    server.wait_for_body(work.as_mut());
     let bytes = server.late_body.borrow().as_ref().unwrap().0.len();
     client.stages().unwrap().invalidate();
     assert!(run_ready(work).is_err());
@@ -482,4 +523,164 @@ fn only_an_exact_stale_rejection_enters_conflict_recovery() {
         client.0.markers.borrow()[0].entry_id,
         result.stale_mutations[0].entry_id
     );
+}
+
+fn moved_notes(server: &Rc<Server>) -> Client {
+    let client = uploader(server, 3);
+    run_ready(queue(&client).push(vec![], || false)).unwrap();
+    server.batch_put.commits.borrow_mut().clear();
+    server.commits.borrow_mut().clear();
+    client.0.cursor.set(32);
+    client.change_entry(id(2), Some(("archive/a.md", b"")));
+    client.change_entry(id(3), Some(("archive/b.md", &vec![3; 1024])));
+    client.change_entry(id(4), None);
+    client
+}
+
+#[test]
+fn independent_moves_and_deletes_share_one_commit_and_keep_late_edits() {
+    let server = Rc::default();
+    let client = moved_notes(&server);
+    server.save_on_commit.set(Some("archive/a.md"));
+    let result = run_ready(queue(&client).push(vec![], || false)).unwrap();
+    assert_eq!((result.mutations_pushed, result.files_deleted), (3, 1));
+    assert!(result.has_more);
+    assert_eq!(*server.batch_put.commits.borrow(), [3]);
+    assert_eq!(*server.batch_put.requests.borrow(), [3]);
+    assert_eq!(server.puts.get(), 0);
+    let state = client.state();
+    assert_eq!(state.base.path.as_deref(), Some("archive/a.md"));
+    assert!(state.dirty.unwrap().queued_block());
+    assert_eq!(client.writer().files.borrow()["archive/a.md"], b"saved");
+    assert!(
+        client
+            .0
+            .tables
+            .get(&id(4).to_string())
+            .unwrap()
+            .base_deleted
+    );
+    assert!(client.budget().is_idle());
+}
+
+#[test]
+fn lost_or_ambiguous_metadata_receipts_preserve_exact_dispatches() {
+    for fault in [
+        "lost",
+        "duplicate",
+        "wrong_entry",
+        "missing",
+        "wrong_revision",
+    ] {
+        let server = Rc::default();
+        let client = moved_notes(&server);
+        server.batch_put.commit_fault.set(Some(fault));
+        assert!(run_ready(queue(&client).push(vec![], || false)).is_err());
+        assert_eq!(client.0.cursor.get(), 32);
+        let mut unresolved = 0;
+        for n in 2..5 {
+            let row = client.0.tables.get(&id(n).to_string()).unwrap().state();
+            if let Some(p) = row.dirty {
+                assert!(!p.queued_block());
+                assert_eq!(row.base.revision, 1);
+                unresolved += 1;
+            } else {
+                assert_eq!(row.base.revision, 2);
+            }
+        }
+        assert_eq!(unresolved, if fault == "lost" { 3 } else { 1 });
+        let result = run_ready(queue(&client).push(vec![], || false)).unwrap();
+        assert_eq!(result.mutations_pushed, unresolved);
+        assert_eq!(*server.batch_put.requests.borrow(), [3]);
+        assert_eq!(server.commits.borrow().len(), 3 + unresolved);
+        assert_eq!(client.0.cursor.get(), 33);
+        assert!(client.budget().is_idle());
+    }
+}
+
+#[test]
+fn a_stalled_metadata_batch_holds_no_payload_and_cancellation_keeps_the_journals() {
+    let server = Rc::default();
+    let client = moved_notes(&server);
+    server.batch_put.commit_fault.set(Some("stall"));
+    let queue = queue(&client);
+    let mut work = Box::pin(queue.push(vec![], || false));
+    for _ in 0..12 {
+        assert!(work.as_mut().now_or_never().is_none());
+        if server.commits.borrow().len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(*server.batch_put.commits.borrow(), [3]);
+    assert_eq!(queue.blocks.waiting_metadata(), 3);
+    assert_eq!(client.budget().usage().reserved, 0.);
+    client.stages().unwrap().invalidate();
+    assert!(run_ready(work).is_err());
+    assert_eq!(queue.blocks.waiting_metadata(), 0);
+    assert_eq!(client.0.cursor.get(), 32);
+    for n in 2..5 {
+        let state = client.0.tables.get(&id(n).to_string()).unwrap().state();
+        assert!(!state.dirty.unwrap().queued_block());
+    }
+}
+
+#[test]
+fn stale_note_journals_are_isolated_and_ambiguous_store_writes_never_retry() {
+    use crate::test_support::faults::Point;
+    use futures_util::future::join;
+
+    for failure in [
+        None,
+        Some(Point::BeforeEntryCommit),
+        Some(Point::EntryStored),
+    ] {
+        let server = Rc::default();
+        let client = uploader(&server, u32::from(failure.is_none()));
+        let store = &client.0.tables;
+        let earlier = store.get(&id(2).to_string());
+        let queue = queue(&client);
+        let attempt = |path: &str| {
+            let cost = queue.blocks.attempt_cost(path, 4, true).unwrap();
+            run_ready(queue.blocks.reserved(
+                path,
+                cost.bytes,
+                Purpose::Note,
+                stages::OperationKind::Upload {
+                    length: 4,
+                    interactive: false,
+                },
+            ))
+            .unwrap()
+        };
+        let a = attempt("batch/2.md");
+        let b = attempt("batch/3.md");
+        let draft = |n| {
+            run_ready(queue.blocks.new_draft(
+                id(n),
+                &format!("batch/{n}.md"),
+                FileDigest::of(b"next"),
+            ))
+            .unwrap()
+        };
+        if let Some(point) = failure {
+            store.faults.fail(point, 1);
+        }
+        let (first, second) = run_ready(join(a.write_block(draft(2)), b.write_block(draft(3))));
+        let stored = |n| store.get(&id(n).to_string());
+        if let Some(point) = failure {
+            // The host can lose its reply on either side of the same atomic write.
+            assert_eq!(first, Err(format!("injected failure at {point:?}")));
+            assert_eq!(second, first);
+            for n in [2, 3] {
+                assert_eq!(stored(n).is_some(), point == Point::EntryStored);
+            }
+        } else {
+            assert_eq!(first, Err("Block snapshot changed".into()));
+            assert_eq!(second, Ok(()));
+            assert_eq!(stored(2), earlier);
+            assert!(stored(3).unwrap().has_pending());
+        }
+        drop((a, b));
+        assert!(client.budget().is_idle());
+    }
 }

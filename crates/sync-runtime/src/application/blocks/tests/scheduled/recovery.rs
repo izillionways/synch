@@ -86,9 +86,14 @@ fn newer_revision_can_replace_either_verified_side_of_publication() {
 #[test]
 fn never_replace_a_prefix_or_later_save_during_omitted_replay() {
     for newer in [false, true] {
-        for save in [b"sec".as_slice(), b"edited"] {
+        for save in [
+            b"sec".as_slice(),
+            b"edited",
+            b"unrelated edit",
+            b"second v2\n\xff",
+        ] {
             let (a, b) = pair();
-            a.push(1, b"second").unwrap();
+            a.push(1, b"second v2").unwrap();
             let b = interrupt(&b, false);
             b.write(save);
             if newer {
@@ -103,6 +108,185 @@ fn never_replace_a_prefix_or_later_save_during_omitted_replay() {
             assert_eq!(a.0.server.gets.get(), gets);
         }
     }
+}
+
+#[test]
+fn interrupted_note_with_a_verified_append_queues_one_follow_up() {
+    for limit in [u64::MAX, u32::MAX.into()] {
+        let (a, b) = pair();
+        a.push(1, b"second v2").unwrap();
+        let b = interrupt(&b, false);
+        b.0.upload_limit.set(limit);
+        let save = "second v2\n추가 내용\n".as_bytes();
+        b.write(save);
+        let server = &a.0.server;
+        let gets = server.gets.get();
+        omitted(&b, 35);
+        assert_eq!(b.0.cursor.get(), 35);
+        assert_eq!(b.state().base.revision, 2);
+        let edit = b.state().dirty.unwrap();
+        assert!(edit.queued_block());
+        assert_eq!(edit.base_revision, 2);
+        server.page(35, true);
+        block_on(b.queue().pull(Some(vec![id(2).to_string()]))).unwrap();
+        assert_eq!(b.state().dirty.unwrap().mutation_id, edit.mutation_id);
+        assert_eq!(b.received(), save);
+        assert_eq!(server.gets.get(), gets);
+        for count in [1, 0] {
+            assert_eq!(
+                block_on(b.queue().push(vec![], || false))
+                    .unwrap()
+                    .mutations_pushed,
+                count
+            );
+        }
+        assert_eq!(b.state().base.revision, 3);
+        assert!(b.state().dirty.is_none());
+        assert_eq!(b.received(), save);
+    }
+}
+
+#[test]
+fn a_verified_append_survives_a_conflict_vacancy_and_a_superseding_head() {
+    for (vacant, newer) in [(true, false), (true, true), (false, true)] {
+        let (a, b) = pair();
+        let server = &a.0.server;
+        a.push(1, b"remote v2").unwrap();
+        let b = if vacant {
+            // The conflict copy has its own entry. The original path was
+            // vacated before the replacement and its journal commit.
+            b.edit(b"mine");
+            server.page(34, true);
+            b.0.tables.faults.fail(Point::EntryStored, 2);
+            assert!(block_on(b.queue().pull(None)).is_err());
+            assert!(b.state().local.is_none());
+            restart(&b)
+        } else {
+            interrupt(&b, false)
+        };
+        let save = "remote v2\n추가 내용\n".as_bytes();
+        b.write(save);
+        b.0.upload_limit.set(u32::MAX.into());
+        if newer {
+            a.push(2, b"latest note").unwrap();
+        }
+        omitted(&b, 35);
+        assert_eq!(b.0.cursor.get(), 35);
+        let files = b.writer().files.borrow();
+        assert_eq!(files.values().filter(|v| v.as_slice() == save).count(), 1);
+        assert_eq!(files.values().any(|v| v == b"mine"), vacant);
+        if newer {
+            assert_eq!(b.state().base.revision, 3);
+            assert_eq!(files[PATH], b"latest note");
+        } else {
+            assert_eq!(b.state().base.revision, 2);
+            assert!(b.state().dirty.unwrap().queued_block());
+            assert_eq!(files[PATH], save);
+        }
+    }
+}
+
+#[test]
+fn a_superseded_append_rechecks_the_reader_after_waiting_for_the_path() {
+    use futures_util::FutureExt;
+    let (a, b) = pair();
+    a.push(1, b"second v2").unwrap();
+    let b = interrupt(&b, false);
+    let save = b"second v2 plus local";
+    b.write(save);
+    let journal = b.state();
+    a.push(2, b"latest note").unwrap();
+    a.0.server.page(35, true);
+    let resources = Resources {
+        entries: vec![],
+        paths: vec![PATH.into()],
+    };
+    let lock = block_on(b.0.coordinator.acquire(&resources, &[])).unwrap();
+    let queue = b.queue();
+    let mut pull = Box::pin(queue.pull(None));
+    assert!(pull.as_mut().now_or_never().is_none());
+    b.0.reader_unavailable.set(true);
+    drop(lock);
+    block_on(pull).unwrap();
+    assert_eq!(b.0.snapshot_reads.get(), 0);
+    assert_eq!(b.state(), journal);
+    assert_eq!(b.received(), save);
+    b.0.reader_unavailable.set(false);
+    a.0.server.page(35, true);
+    block_on(b.queue().pull(None)).unwrap();
+    assert_eq!(b.state().base.revision, 3);
+    assert!(b.writer().files.borrow().values().any(|v| v == save));
+}
+
+#[test]
+fn an_append_to_the_old_note_cannot_undo_a_remote_truncation() {
+    let (a, b) = pair();
+    a.push(1, b"ini").unwrap();
+    let b = interrupt(&b, true);
+    b.write(b"initiaL plus local");
+    omitted(&b, 35);
+    assert_eq!(b.state().base.revision, 1);
+    assert_eq!(b.state().remote.unwrap().revision, 2);
+    assert!(b.state().dirty.is_none());
+    assert_eq!(b.received(), b"initiaL plus local");
+}
+
+#[test]
+fn another_save_during_append_verification_leaves_the_journal_intact() {
+    let (a, b) = pair();
+    a.push(1, b"second v2").unwrap();
+    let b = interrupt(&b, false);
+    b.0.upload_limit.set(u32::MAX.into());
+    b.write(b"second v2 plus");
+    b.0.grow_after_stat.set(true);
+    omitted(&b, 35);
+    assert_eq!(b.state().base.revision, 1);
+    assert_eq!(b.state().remote.unwrap().revision, 2);
+    assert!(b.state().dirty.is_none());
+    assert_eq!(b.received(), b"an even longer save");
+}
+
+#[test]
+fn read_only_replay_does_not_publish_an_append() {
+    for newer in [false, true] {
+        let (a, b) = pair();
+        a.push(1, b"second v2").unwrap();
+        let b = interrupt(&b, false);
+        b.write(b"second v2 plus local");
+        if newer {
+            a.push(2, b"latest note").unwrap();
+        }
+        a.0.server.page(35, true);
+        let mut queue = b.queue();
+        queue.read_only = true;
+        assert!(
+            block_on(queue.pull(None))
+                .unwrap_err()
+                .contains("Pull incomplete")
+        );
+        assert_eq!(b.state().base.revision, 1);
+        assert!(b.state().dirty.is_none());
+        assert_eq!(b.received(), b"second v2 plus local");
+    }
+}
+
+#[test]
+fn an_unowned_create_cannot_claim_a_similar_note_after_an_interruption() {
+    let server = Rc::default();
+    let a = Client::new(&server);
+    a.push(0, b"initial").unwrap();
+    let b = Client::new(&server);
+    b.0.tables.faults.fail(Point::EntryStored, 1);
+    server.page(33, true);
+    assert!(block_on(b.queue().pull(None)).is_err());
+    assert_eq!(b.state().base.revision, 0);
+    let b = restart(&b);
+    let before = b.state();
+    b.write(b"initial but unrelated");
+    server.page(33, true);
+    block_on(b.queue().pull(None)).unwrap();
+    assert_eq!(b.state(), before);
+    assert_eq!(b.received(), b"initial but unrelated");
 }
 
 #[test]

@@ -37,12 +37,19 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
                 retry,
                 buffers,
             };
+            let prepared = self.pipeline.as_ref().and_then(|p| p.transfer_slot());
+            let mut window: Limit = limits.into();
+            // A full first batch on a slow uplink delays the first receipt.
+            // Subsequent batches use the negotiated limits as usual.
+            if prepared.is_some() && !lane.upload_started.replace(true) {
+                window.items = window.items.min(4);
+            }
             return lane
                 .uploads
                 .run(
                     job,
                     cost,
-                    limits.into(),
+                    window,
                     H::invalid,
                     self.host.batch_turn(),
                     async move |mut jobs| {
