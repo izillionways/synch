@@ -1,14 +1,14 @@
-import { SyncContentRuntime, createFixedBudget } from "@synch/sync-runtime/testing";
+import { SyncContentRuntime, createBytesInFlightBudget } from "@synch/sync-runtime/testing";
 import type { TestVault } from "@synch/sync-testkit/account";
 import { expect, onTestFinished, vi } from "bun:test";
 import { offlineVault } from "../../../apps/obsidian-plugin/src/test-support/offline-vault";
-import { VaultDevice } from "../harness/device";
+import { CONFIG_DIR, VaultDevice } from "../harness/device";
 
 export async function offlinePeer(
   baseUrl: string, cookie: string, mobile: boolean, remote: TestVault, grace = false,
   beforeOpen?: (vault: ReturnType<typeof offlineVault>) => Promise<void>,
 ) {
-  const vault = offlineVault(mobile);
+  const vault = offlineVault(mobile, CONFIG_DIR);
   const { adapter } = vault;
   let closeCurrent: (() => Promise<void>) | undefined;
   onTestFinished(async () => {
@@ -21,9 +21,9 @@ export async function offlinePeer(
     const issue = vi.fn((localId: string) => remote.token(localId));
     const access = await vault.open(baseUrl, remote.id, cookie, (_, __, input) => issue(input.localVaultId));
     const { store } = access;
-    const budget = createFixedBudget(mobile, undefined, {}, {});
-    const fixed = budget as typeof budget & { fixedGrace(enabled: boolean): void };
-    if (grace) fixed.fixedGrace(true);
+    const budget = createBytesInFlightBudget(undefined, mobile);
+    const adaptive = budget as typeof budget & { testGrace(enabled: boolean): void };
+    if (grace) adaptive.testGrace(true);
     const content = new SyncContentRuntime({ byteBudget: budget });
     const device = new VaultDevice("offline", baseUrl, { ...remote, token: access.token }, remote.key,
       adapter, store, content, vault.configSource);
@@ -31,7 +31,7 @@ export async function offlinePeer(
     closeCurrent = async () => {
       try { await device.close(); } finally {
         try { await content.dispose(); } finally {
-          if (grace) fixed.fixedGrace(false);
+          if (grace) adaptive.testGrace(false);
           budget.dispose();
         }
       }

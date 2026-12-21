@@ -6,9 +6,10 @@ import type { SyncEngine as SyncRuntime, SyncEngineDeps } from "@synch/sync-runt
 import { createTestSyncStore, listEntries, replaceDirtyEntry } from "@synch/sync-runtime/testing";
 import type { TestVault } from "@synch/sync-testkit/account";
 import { createTransport } from "@synch/sync-testkit/transport";
-import { isContentTransfer, SharedBandwidth } from "./bandwidth";
+import { isContentTransfer, transferItems, SharedBandwidth } from "./bandwidth";
 import { FilesystemVault } from "./vault";
 import { SyncMetrics } from "./metrics";
+import { deviceTokens } from "./tokens";
 import { directScenario, type Scenario } from "./profiles";
 
 // The comparison driver runs this same file against historical checkouts.
@@ -43,8 +44,29 @@ async function attachBenchmarkVault(
   return localVaultId;
 }
 
+// Repeatable pressure during the scan only. Concurrent reads model a
+// serialized disk. Concurrent digest jobs add a main-thread CPU stall.
+class ScanPressure {
+  private readonly active = { cpu: 0, disk: 0 };
+  enabled = false;
+  constructor(private readonly kind: Scenario["localWork"]) {}
+
+  async run<T>(stage: "cpu" | "disk", work: () => Promise<T>): Promise<T> {
+    if (!this.enabled || (this.kind !== "combined" && stage !== this.kind)) return work();
+    const competing = this.active[stage]++ > 0;
+    try {
+      await delay(2);
+      if (competing && stage === "disk") await delay(12);
+      if (competing && stage === "cpu") {
+        const until = performance.now() + 10;
+        while (performance.now() < until) { /* controlled CPU load */ }
+      }
+      return await work();
+    } finally { this.active[stage]--; }
+  }
+}
+
 export class Device {
-  readonly store = createTestSyncStore(undefined, null);
   readonly vault: FilesystemVault;
   private readonly scan = new SyncMetrics();
   readonly metrics = new SyncMetrics();
@@ -61,12 +83,34 @@ export class Device {
   downloadRequests = 0;
   downloadedBytes = 0;
   pageRequests = 0;
+  private changes?: runtime.SyncChangeSourceContext;
+  private edits: { path: string; bytes: Uint8Array; after: number }[] = [];
+  private readonly saves: Promise<void>[] = [];
+  private completed = 0;
+  private async save(path: string, bytes: Uint8Array) {
+    await this.vault.writeBinary(path, bytes);
+    this.metrics.editStarted(path);
+    const currentStat = () => this.vault.statFile(path);
+    const file = { stat: await currentStat(), currentStat, readBytes: () => this.vault.readBytes(path) };
+    const result = await this.changes!.handleLocalChange({ operation: "create", path, file });
+    if (result !== "queued") throw new Error("Failed to queue foreground save");
+  }
+  private completedFile(path: string) {
+    if (!this.metrics.fileCompleted(path)) return;
+    // Drive edits from completed background files, independent of request
+    // grouping and retries. A foreground save must never block a network slot.
+    this.completed++;
+    if (this.edits.length && this.completed >= this.edits[0].after) {
+      const edit = this.edits.shift()!;
+      this.saves.push(this.save(edit.path, edit.bytes).catch(error => { this.errors.push(String(error)); }));
+    }
+  }
   private readonly transport = createTransport({
     beforeSend: text => {
-      const message = JSON.parse(text) as { type: string };
+      const message = JSON.parse(text) as { type: string; mutations: unknown[] };
       if (!this.measuring) return;
       if (message.type === "commit_mutations") {
-        this.metrics.commitStarted();
+        this.metrics.commitStarted(message.mutations.length);
         return delay(this.profile.commitDelayMs);
       }
       if (message.type === "list_entry_states") {
@@ -83,6 +127,7 @@ export class Device {
     },
     beforeRequest: input => {
       if (!this.measuring || !isContentTransfer(input)) return;
+      this.metrics.transferStarted(transferItems(input));
       if (input.method === "PUT" && input.body instanceof ArrayBuffer) {
         this.metrics.uploadStarted(input.body.byteLength);
         const attachment = this.profile.fixture === "mixed" && input.body.byteLength >= 8 * 1024 ** 2;
@@ -98,13 +143,34 @@ export class Device {
     },
   });
 
-  constructor(directory: string, baseUrl: string, remote: TestVault, key: Uint8Array) {
+  private readonly scheduled?: { content: testing.SyncContentRuntime; budget: ReturnType<typeof testing.createAdaptiveBudget> };
+
+  private readonly pressure?: ScanPressure;
+  private maxEventLoopDelayMs = 0;
+
+  constructor(directory: string, baseUrl: string, remote: TestVault, key: Uint8Array, localWork?: Scenario["localWork"], measureHttp = false, readonly store = createTestSyncStore(undefined, null)) {
+    const pressure = localWork ? new ScanPressure(localWork) : undefined;
+    this.pressure = pressure;
+    // Explicit injection also selects adaptive HTTP on revisions predating adaptiveProfile.
+    if (measureHttp || pressure) {
+      const budget = testing.createAdaptiveBudget(false, undefined, {}, {});
+      const content = new testing.SyncContentRuntime({ byteBudget: budget });
+      if (pressure) {
+        budget.tuneLocal(localWork !== "disk", localWork !== "cpu");
+        const hash = content.hashAndReturnBytes.bind(content);
+        content.hashAndReturnBytes = bytes => pressure.run("cpu", () => hash(bytes));
+      }
+      this.scheduled = { budget, content };
+    }
     this.vault = new FilesystemVault(directory);
+    if (pressure) {
+      const read = this.vault.readBytes.bind(this.vault);
+      this.vault.readBytes = path => pressure.run("disk", () => read(path));
+    }
     const error = (message: unknown) => { if (this.errors.length < 20) this.errors.push(String(message)); };
     const requests: SyncRequestDeps = {
       getApiBaseUrl: () => baseUrl,
-      getSyncToken: () => remote.token(this.localId),
-      invalidateSyncToken() {},
+      ...deviceTokens(remote, () => this.localId),
       httpClient: { request: async input => {
         const shaped = this.measuring && isContentTransfer(input) ? this.bandwidth : undefined;
         if (input.method === "PUT" && input.body instanceof ArrayBuffer) await shaped?.transfer(input.body.byteLength);
@@ -115,13 +181,14 @@ export class Device {
     };
     let protocol: "unknown" | "v2" | "v3" = "unknown";
     this.runtime = createRuntime({
+      ...(this.scheduled ? { contentRuntime: this.scheduled.content } : { adaptiveProfile: "desktop" as const }),
       readDeployment: async () => protocol,
       async confirmDeployment(_base, observed) {
         if (protocol !== "v3") protocol = observed;
         return protocol;
       },
       clientInfo: { type: "obsidian-plugin", version: "0.8.0" },
-      vaultAdapter: this.vault, vaultConfigSource: { listFiles: () => Promise.resolve([]) }, changeSource: { start() {} },
+      vaultAdapter: this.vault, vaultConfigSource: { listFiles: () => Promise.resolve([]) }, changeSource: { start: context => { this.changes = context; } },
       // Older comparison targets construct their own authorized HTTP client.
       ...requests,
       ...createSyncAccess(requests),
@@ -130,7 +197,7 @@ export class Device {
       ...benchmarkSelection,
       shouldDeferSyncWork: () => this.deferred, hasActiveRemoteVaultSession: () => true, isOffline: () => false,
       diagnostics: {
-        record: event => { if (this.measuring && event.type === "file_sync_completed") this.metrics.fileCompleted(event.path); },
+        record: event => { if (this.measuring && event.type === "file_sync_completed") this.completedFile(event.path); },
         recordError: error, clear() {}, getSnapshot: () => ({ count: 0, text: "" }), subscribe: () => () => {},
       },
       onSyncError: e => { error(e); return Promise.resolve(); }, notifySyncConflict: () => error("Unexpected conflict"),
@@ -144,9 +211,39 @@ export class Device {
   async connect() {
     if (!(await this.runtime.startAutoSync()) || !this.policy) throw new Error(`Session setup failed: ${this.errors.join("; ")}`);
   }
-  async queue(paths: string[]) {
+  async queue(paths: string[], priorityEdits = 0) {
+    if (priorityEdits) {
+      // Hold back a few fixture notes and save them through the real event path
+      // during transfer. Verification still expects the original full fixture.
+      this.runtime.registerVaultEvents();
+      const delayed = paths.slice(-priorityEdits);
+      paths = paths.slice(0, -priorityEdits);
+      for (const [i, path] of delayed.entries()) {
+        this.edits.push({ path, bytes: await this.vault.readBytes(path),
+          after: Math.floor((i + 1) * paths.length / (priorityEdits + 1)) });
+        await this.vault.remove(path);
+      }
+    }
+    let last = performance.now();
+    const tick = () => {
+      const now = performance.now();
+      this.maxEventLoopDelayMs = Math.max(this.maxEventLoopDelayMs, now - last - 10);
+      last = now;
+    };
+    const timer = this.pressure ? setInterval(tick, 10) : undefined;
+    if (this.pressure) {
+      this.pressure.enabled = true;
+      this.runtime.enableAdmissionMetrics();
+    }
     this.scan.start();
-    try { await this.runtime.reconcileOnce(); } finally { this.scan.stop(); }
+    try { await this.runtime.reconcileOnce(); } finally {
+      this.scan.stop();
+      if (this.pressure) {
+        clearInterval(timer);
+        tick();
+        this.pressure.enabled = false;
+      }
+    }
     const entries = new Map((await listEntries(this.store)).map(e => [e.path, e]));
     const dirty = await this.store.listDirtyEntries();
     if (dirty.length !== paths.length) throw new Error(`Pending count ${dirty.length} != ${paths.length}`);
@@ -163,6 +260,7 @@ export class Device {
     this.deferred = false;
     try {
       if (!(await this.runtime.syncNow())) throw new Error("syncNow did not complete successfully");
+      if (this.saves.length) await Promise.all(this.saves);
       await drain(this.runtime);
       if (this.errors.length) throw new Error(this.errors.join("; "));
       if (this.runtime.hasInFlightSyncWork() || await this.runtime.hasPendingMutations()) throw new Error("Sync did not drain");
@@ -178,12 +276,20 @@ export class Device {
     finally { this.measuring = false; this.metrics.stop(); }
     const scan = this.scan.snapshot();
     return { ...this.metrics.snapshot(),
+      ...(this.pressure ? { maxEventLoopDelayMs: this.maxEventLoopDelayMs } : {}),
       scanPeakRssBytes: scan.peakSampledRssBytes, scanPeakArrayBuffersBytes: scan.peakArrayBuffersBytes,
       scanRssIncreaseBytes: scan.sampledRssIncreaseBytes, scanMs: scan.totalMs,
       pageRequests: this.pageRequests, downloadRequests: this.downloadRequests, downloadedBytes: this.downloadedBytes };
   }
   async close() {
-    try { await this.runtime.dispose(); } finally { this.transport.close(); await this.store.close(); }
+    try {
+      await this.runtime.dispose();
+    } finally {
+      this.transport.close();
+      this.scheduled?.budget.dispose();
+      await this.scheduled?.content.dispose();
+      await this.store.close();
+    }
   }
 }
 function delay(ms: number): Promise<void> | undefined {

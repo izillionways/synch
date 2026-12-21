@@ -86,6 +86,9 @@ impl blocks::Host for Direct {
                 .await?,
         )?))
     }
+    fn http_congested(error: &Error) -> bool {
+        error.congested()
+    }
     fn server_code(error: &Error) -> Option<String> {
         match error {
             Error::Remote { code, .. } => Some(code.clone()),
@@ -100,6 +103,18 @@ impl blocks::Host for Direct {
     }
     fn cache(&self) -> Result<blocks::Cache<Self::Bytes, Self::Error>> {
         self.policy.host.live.retry_cache()
+    }
+    async fn batch_turn(&self) -> Result<()> {
+        tokio::task::yield_now().await;
+        self.budget().check()
+    }
+    fn batch_error(code: String) -> Error {
+        Error::Remote {
+            message: format!("Block transfer failed ({code})"),
+            code,
+            realtime: false,
+            status: None,
+        }
     }
     fn rejected(&self, error: ServerRejection) -> Error {
         Error::Remote {
@@ -284,6 +299,7 @@ impl blocks::Host for Direct {
             expected,
             self.policy.host.tasks.clone(),
             grant.hold(0)?,
+            self.budget().planning_reads(),
         )
         .await
     }

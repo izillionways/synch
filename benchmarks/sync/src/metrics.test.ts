@@ -15,10 +15,14 @@ describe("local admission measurements", () => {
         peakCpuJobs: 1, peakDiskReads: 2, peakHttpRequests: 3, peakBulkHttpRequests: 2,
         peakBulkPayloads: 2, peakProtectedPayloads: 1, peakWaitingPayloads: 4, targetChanges: 0,
       },
+      local: { scanFiles: 3, scanBytes: 100, scanReadMs: 1, scanDigestMs: 2, cpuChanges: 1, diskChanges: 0 },
+      planning: { calls: 3, bytes: 100, discardedBytes: 5, peakReadBytes: 50, windowChanges: 1 },
       stageTimings: { cpu: timing, disk: timing, readAndHash: timing, http: timing },
     };
     const live = {
       ...counters, path: "private.md", vaultId: "private", entryId: 42,
+      local: { ...counters.local, path: "private" },
+      planning: { ...counters.planning, id: "private" },
       scheduling: { ...counters.scheduling, vaultId: "private" },
       stageTimings: { ...counters.stageTimings, http: { ...timing, path: "private.md" } },
     };
@@ -129,5 +133,23 @@ describe("push benchmark observations", () => {
       notesAppliedBeforeAttachmentUploadCompleted: null,
     });
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+it("measures items per request and latency from the foreground save, ignoring replays", () => {
+  let clock = 0;
+  const metrics = new SyncMetrics(() => clock);
+  metrics.start();
+  for (const size of [1, 16, 4]) metrics.transferStarted(size);
+  metrics.commitStarted(8);
+  clock = 120;
+  metrics.editStarted("saved.md");
+  clock = 150;
+  metrics.fileCompleted("saved.md");
+  clock = 400;
+  metrics.fileCompleted("saved.md");
+  metrics.stop();
+  expect(metrics.snapshot()).toMatchObject({
+    priorityEdits: 1, priorityEditP95Ms: 30, transferItemsP50: 4, transferItemsP95: 16, commitItemsP95: 8,
   });
 });

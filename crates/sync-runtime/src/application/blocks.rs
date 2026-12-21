@@ -2,6 +2,7 @@
 //! vault key. Neither an upload receipt nor an installation advances a cursor.
 mod acknowledge;
 mod attempt;
+mod batch;
 mod dispatch;
 mod download;
 mod legacy;
@@ -89,10 +90,16 @@ pub trait Host: Clone + 'static {
         Ok(None)
     }
     fn server_code(error: &Self::Error) -> Option<String>;
+    fn http_congested(_error: &Self::Error) -> bool {
+        false
+    }
     fn transfer_missing(error: &Self::Error) -> bool;
     fn transfer_closed(error: &Self::Error) -> bool;
     fn cache(&self) -> Result<Cache<Self::Bytes, Self::Error>, Self::Error>;
     fn rejected(&self, error: ServerRejection) -> Self::Error;
+    /// An individual HTTP error has no transport status and must not be
+    /// treated as a realtime session instruction.
+    fn batch_error(code: String) -> Self::Error;
     fn uuid(&self) -> Result<Id, Self::Error>;
     fn now(&self) -> f64;
     /// Observe completed transfers only after the local entry commits.
@@ -171,6 +178,10 @@ pub trait Host: Clone + 'static {
     }
     /// Give the host a chance to process cancellation during buffered planning.
     async fn yield_upload(&self) -> Result<(), Self::Error> {
+        self.budget().check()
+    }
+    /// Let already runnable host completions join a newly opened batch.
+    async fn batch_turn(&self) -> Result<(), Self::Error> {
         self.budget().check()
     }
     /// Revalidate the named file within the caller's existing reservation.
@@ -322,7 +333,9 @@ pub trait Host: Clone + 'static {
 type Grant<H> = ContentReservation<<H as Host>::Bytes, <H as Host>::Error>;
 
 pub struct Blocks<'a, H: Host, T> {
+    batches: Option<std::rc::Rc<batch::Batches<H>>>,
     grant: Option<Grant<H>>,
+    note_queued: Option<f64>,
     generation: Option<u64>,
     pipeline: Option<sync_resources::memory::Pipeline<'a, H::Bytes, H::Error>>,
     host: H,
@@ -340,7 +353,9 @@ impl<S: crate::application::pull::PullStore> Attachment<S> {
         vault: Id,
     ) -> Blocks<'_, H, impl Tables<Error: Into<S::Error>>> {
         Blocks {
+            batches: None,
             grant: None,
+            note_queued: None,
             generation: host.stages().and_then(StageQueue::generation),
             pipeline: None,
             host,
@@ -491,9 +506,6 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
         request: &http::Request,
         body: Option<&H::Bytes>,
     ) -> Result<Reply<H::Bytes>, H::Error> {
-        let host = self.host.clone();
-        let path = path.to_owned();
-        let generation = self.generation;
         // A scheduled PUT already owns the transport copy. Give the
         // transport the permit too, including across detached retries.
         let hold = match (self.pipeline.is_some(), body, request.download_limit()) {
@@ -502,15 +514,62 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
             (_, _, Some(limit)) => self.grant()?.hold(limit as u64)?,
             _ => Hold::current(),
         };
-        request
+        self.dispatch_http(vec![path.to_owned()], upload, request, body, hold)
+            .await
+    }
+
+    async fn dispatch_http(
+        &self,
+        paths: Vec<String>,
+        upload: bool,
+        request: &http::Request,
+        body: Option<&H::Bytes>,
+        hold: Hold,
+    ) -> Result<Reply<H::Bytes>, H::Error> {
+        if body.is_some() && self.quota_exceeded() {
+            return Err(H::batch_error("quota_exceeded".into()));
+        }
+        let host = self.host.clone();
+        let generation = self.generation;
+        let budget = self.host.budget();
+        let started = (self.pipeline.is_some() && budget.resource_limits().is_some())
+            .then(|| self.host.now());
+        let reply = request
             .send_held(self.host.http(), body, hold, move || {
                 host.budget().check()?;
                 if let Some(queue) = host.stages() {
                     queue.check(generation.ok_or_else(|| H::invalid("Closed block session"))?)?;
                 }
-                host.session(&path, upload)
+                let mut session = None;
+                for path in &paths {
+                    let current = host.session(path, upload)?;
+                    if session.is_some_and(|first| first != current) {
+                        return Err(H::invalid("Changed block session"));
+                    }
+                    session = Some(current);
+                }
+                session.ok_or_else(|| H::invalid("Empty transfer"))
             })
-            .await
+            .await?;
+        if let Some(started) = started
+            && self.check_generation().is_ok()
+        {
+            // Count actual ciphertext, never a GET limit or a control response.
+            let bytes = match &reply {
+                Reply::Ciphertext(data) => data.len(),
+                _ => body.map_or(0, Bytes::len),
+            };
+            if bytes > 0 {
+                let finished = self.host.now();
+                budget.http_completed(sync_resources::memory::HttpSample {
+                    started,
+                    finished,
+                    bytes: bytes as u64,
+                    note_ms: self.note_queued.map(|queued| finished - queued),
+                });
+            }
+        }
+        Ok(reply)
     }
 
     async fn snapshot(&self, id: Id, path: &str) -> Result<Option<StateRow>, H::Error> {
