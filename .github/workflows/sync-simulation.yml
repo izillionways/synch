@@ -1,6 +1,7 @@
 name: V3 sync simulation
 
 on:
+  workflow_call:
   schedule:
     # 00:17/01:17 New York and 05:17/06:17 London.
     - cron: "17 5 * * *"
@@ -16,22 +17,10 @@ on:
         type: string
         required: true
         default: "1"
-  push:
-    branches: [main]
-    paths: &simulation-files
-      - ".github/workflows/sync-simulation.yml"
-      - ".github/scripts/*sync-simulation.sh"
-      - "benchmarks/sync/simulation/**"
-      - "simulation/**"
-      - "apps/api/test/simulation/**"
-      - "apps/api/test/helpers/engine-runtime.ts"
-      - "apps/api/test/helpers/sqlite-coordinator.ts"
-      - "apps/api/src/server/engine/**"
-      - "apps/api/src/server/modules/sync/**"
-      - "apps/api/src/deploy/runtimes/bun/**"
-      - ".bun-version"
-  pull_request:
-    paths: *simulation-files
+      race_edits:
+        description: Edit files during active transfers
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,15 +39,14 @@ jobs:
           persist-credentials: false
       - name: Check seed selection and replay boundaries
         run: bash .github/scripts/test-sync-simulation.sh
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
+      - uses: ./.github/actions/setup-js
         with:
-          node-version: 24
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: .bun-version
+          cache-scope: api
       - run: pnpm install --frozen-lockfile --filter @synch/api...
+        id: dependencies
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
       - uses: taiki-e/install-action@v2
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
@@ -66,6 +54,18 @@ jobs:
       - name: Test the simulation host and replay tools
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         run: cargo nextest run --locked -p sync-simulation -p sync-simulation-host -p sync-simulation-runner --cargo-profile simulation
+      # A failing nextest case must not suppress the per-scenario report.
+      - name: Run shared Rust integration cases
+        id: shared
+        if: "!cancelled() && matrix.shard == 0 && steps.dependencies.outcome == 'success'"
+        env:
+          SYNCH_CASE_REPORT: ${{ runner.temp }}/shared.jsonl
+        run: pnpm test:integration:runtime
+      - name: Require all shared scenarios on Rust
+        if: "!cancelled() && (steps.shared.outcome == 'success' || steps.shared.outcome == 'failure')"
+        env:
+          SYNCH_CASE_REPORT: ${{ runner.temp }}/shared.jsonl
+        run: pnpm ci:sync-coverage runtime
       - name: Run V3 sync simulations
         id: simulation
         shell: bash
@@ -75,6 +75,7 @@ jobs:
           SHARDS: ${{ strategy.job-total }}
           FIRST_SEED: ${{ inputs.first_seed }}
           SEED_COUNT: ${{ inputs.seed_count }}
+          RACE_EDITS: ${{ inputs.race_edits }}
           SYNCH_SIMULATION_OUTPUT: ${{ runner.temp }}/sync-simulation
         run: |
           set -o pipefail

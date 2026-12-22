@@ -152,7 +152,7 @@ fn prepare(input: &Input, key: &[u8]) -> Result<(Device, Option<Device>)> {
                     if install {
                         device.checkpoint().await?;
                     }
-                    Ok::<_, String>(())
+                    Ok::<_, sync_simulation_host::Error>(())
                 })?;
             } else {
                 let writer = Device::new(&config.host, remote, key, 1 << 36)?;
@@ -220,7 +220,7 @@ async fn priority(device: &Device, entries: &[Entry]) -> Result<()> {
                 .insert(entry.path.clone(), device.clock.elapsed());
             device.observe(&entry.path, Change::Create).await?;
         }
-        Ok::<_, String>(())
+        Ok::<_, sync_simulation_host::Error>(())
     };
     futures_util::future::try_join(device.drain(true), saves).await?;
     if !device.stats().borrow().edits.is_empty() {
@@ -241,7 +241,7 @@ async fn measure(
             device.stats().borrow_mut().files_scanned = Some(scan.files_scanned);
             if scan.files_scanned != entries.len()
                 || scan.files_queued_for_upsert != changed
-                || !scan.queued_deletes.is_empty()
+                || scan.files_queued_for_delete != 0
             {
                 return Err("Unexpected scan result".into());
             }
@@ -279,8 +279,10 @@ async fn measure(
             device.drain(true).await
         }
         Workload::Resume => {
-            // Drop the running queue with real, unfinished work. Only the
-            // durable store, vault and remote survive into the next session.
+            // A stop can drop callbacks for files already written by a batch.
+            // Measure the successful creates across both sessions. The final
+            // verification still checks every file, stored revision and cursor.
+            device.stats().borrow_mut().track_creates = true;
             let mut pull = Box::pin(device.drain(false));
             poll_fn(|cx| {
                 if let Poll::Ready(result) = pull.as_mut().poll(cx) {
@@ -356,7 +358,9 @@ fn report(
     Ok(metrics)
 }
 
-pub fn run(input: Input) -> Result<Value> {
+pub fn run(mut input: Input) -> Result<Value> {
+    // The manifest workload includes synthetic .bin attachments.
+    input.config.host.file_rules.include_other_files = true;
     let start = Instant::now();
     let Input { config, entries } = &input;
     let workload = config.workload;
@@ -366,9 +370,9 @@ pub fn run(input: Input) -> Result<Value> {
         || (workload == Workload::Priority && entries.len() < 100)
         || (workload == Workload::Resume && entries.len() < 100)
         || !(1..=32).contains(&config.host.concurrency)
-        || !(1..=32).contains(&config.host.batch_size)
+        || !(1..=256).contains(&config.host.batch_size)
         || !(1..=64).contains(&config.host.readers)
-        || !(32..=512).contains(&config.host.memory_mib)
+        || !(32..=1024).contains(&config.host.memory_mib)
     {
         return Err("Invalid simulation parameters".into());
     }
@@ -400,7 +404,8 @@ pub fn run(input: Input) -> Result<Value> {
         return Err(format!(
             "Expected {changed} file completions, got {}",
             metrics["filesApplied"]
-        ));
+        )
+        .into());
     }
     let expected = entries
         .iter()
@@ -464,6 +469,7 @@ mod tests {
                     readers: 4,
                     batch_size: 32,
                     memory_mib: 128,
+                    file_rules: Default::default(),
                     environment: Environment {
                         rtt_ms: 100.,
                         read_ms: 0.1,
@@ -659,6 +665,9 @@ mod tests {
     fn interrupted_pull_recovers_the_original_snapshot() {
         let sample = run(input(Workload::Resume, 173)).unwrap();
         assert_eq!(sample["metrics"]["filesApplied"], 173);
+        assert_eq!(sample["metrics"]["writeCalls"], 173);
+        let interrupted = sample["metrics"]["interruptedAt"].as_u64().unwrap();
+        assert!((1..173).contains(&interrupted));
         assert!(sample["metrics"]["resumeToFirstFileMs"].as_f64().unwrap() > 0.);
     }
 

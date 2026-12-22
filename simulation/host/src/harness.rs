@@ -1,8 +1,39 @@
 //! V3 test driver. A single timeline owns the order of all peer I/O.
 //! Fresh vault keys, encrypted bodies and nonces never enter the event stream.
+mod boundaries;
+pub(crate) use boundaries::Boundary;
+pub use boundaries::{Transfer, TransferEdit};
+#[cfg(test)]
+mod captures;
+#[cfg(test)]
+mod delayed_rename;
+mod events;
+mod faults;
+#[cfg(test)]
+mod interrupted_moves;
+pub use faults::Fault;
+pub(crate) use faults::Faults;
+#[cfg(test)]
+mod occupied_move;
+#[cfg(test)]
+mod path_reuse;
+#[cfg(test)]
+mod receipts;
+#[cfg(test)]
+mod recovery;
+#[cfg(test)]
+mod replacement;
+mod replicas;
+#[cfg(test)]
+mod retirement;
+#[cfg(test)]
+mod scans;
+#[cfg(test)]
+mod server_state;
 mod timeline;
+pub use crate::session::Request;
 use crate::{
-    Config, Device, Result,
+    Config, Device, Error, Result,
     clock::{Clock, Environment, Link},
     remote::Remote,
 };
@@ -10,25 +41,13 @@ use futures_util::future::try_join_all;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    future::{pending, poll_fn},
     rc::Rc,
-    task::Poll,
 };
 use sync_platform::{Crypto, native_crypto::MappedCrypto};
 use sync_runtime::local::events::Change;
 use sync_vault_io::Writer;
 pub use timeline::{Activity, Event, Step};
 use zeroize::Zeroizing;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Fault {
-    AfterWrite,
-    AfterCommit,
-    NetworkError,
-    WriteError,
-}
-
-const INJECTED: &str = "simulated I/O failure";
 
 type Selector = Box<dyn FnMut(&[u64]) -> u64>;
 
@@ -54,33 +73,6 @@ impl Controller {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Faults {
-    armed: Cell<Option<(Fault, u8)>>,
-    triggered: Cell<Option<Fault>>,
-}
-
-impl Faults {
-    pub async fn hit(&self, point: Fault) -> Result<()> {
-        let Some((fault, skip)) = self.armed.get() else {
-            return Ok(());
-        };
-        if point != fault {
-            return Ok(());
-        }
-        if skip > 0 {
-            self.armed.set(Some((point, skip - 1)));
-            return Ok(());
-        }
-        self.armed.take();
-        self.triggered.set(Some(point));
-        match point {
-            Fault::AfterCommit | Fault::AfterWrite => pending().await,
-            Fault::NetworkError | Fault::WriteError => Err(INJECTED.into()),
-        }
-    }
-}
-
 pub struct World {
     clock: Clock,
     config: Config,
@@ -91,6 +83,9 @@ pub struct World {
 
 impl World {
     pub fn new(peers: usize, choose: impl FnMut(&[u64]) -> u64 + 'static) -> Result<Self> {
+        if peers == 0 {
+            return Err("a scenario needs at least one peer".into());
+        }
         let mut key = Zeroizing::new(vec![0; 32]);
         MappedCrypto::default().random(&mut key)?;
 
@@ -111,6 +106,7 @@ impl World {
             readers: 2,
             batch_size: 4,
             memory_mib: 128,
+            file_rules: Default::default(),
         };
         let clock = Clock::new(&config.environment);
         let control = Controller(Rc::new(Control {
@@ -146,15 +142,31 @@ impl World {
         Ok(index)
     }
 
-    pub fn write(&self, peer: usize, path: &str, bytes: Vec<u8>) -> Result<()> {
-        let d = &self.devices[peer];
-        let change = if d.vault.files.borrow().contains_key(path) {
-            Change::Modify
-        } else {
-            Change::Create
+    pub fn write(&self, peer: usize, path: &str, bytes: impl Into<Vec<u8>>) -> Result<()> {
+        self.clock
+            .run(self.observe_write(peer, path, bytes.into()))
+            .map(drop)
+    }
+
+    pub async fn observe_write(&self, peer: usize, path: &str, bytes: Vec<u8>) -> Result<bool> {
+        let d = self.devices.get(peer).ok_or("unknown writer")?;
+        let (change, unchanged) = match d.vault.files.borrow().get(path) {
+            Some(file) => (Change::Modify, file.bytes.as_ref() == &bytes),
+            None => (Change::Create, false),
         };
         d.vault.put(path, bytes);
-        self.clock.run(d.observe(path, change))
+        let result = d.observe_change(path, change).await;
+        // A repeated save can refresh the file stat without queuing a revision.
+        // A suppressed watcher also reports IgnoredEdit, but misses that refresh.
+        if unchanged && result == Err(Error::IgnoredEdit) {
+            let file = d.vault.file(path)?;
+            if let Some(row) = d.store.local_state(path).and_then(|s| s.local)
+                && row.cached_hash(path, file.stat()) == Some(&crate::digest(&file.bytes))
+            {
+                return Ok(false);
+            }
+        }
+        result
     }
 
     pub fn rename(&self, peer: usize, from: &str, to: &str) -> Result<()> {
@@ -184,6 +196,7 @@ impl World {
     pub fn reopen(&mut self, peer: usize) -> Result<()> {
         crate::admission::checked(&self.devices[peer])?;
         self.devices[peer] = self.devices[peer].restart(&self.key)?;
+        self.devices[peer].session.engine.invalidate_file_rules();
         self.devices[peer].budget.enable_metrics();
         Ok(())
     }
@@ -214,39 +227,8 @@ impl World {
             .map(drop)
     }
 
-    pub fn interrupt(&mut self, peer: usize, fault: Fault) -> Result<()> {
-        let control = &self.devices[peer].clock.1;
-        control.triggered.take();
-        control.armed.set(Some((fault, 0)));
-        let result = self.clock.run(async {
-            let mut work = std::pin::pin!(self.devices[peer].drain(fault == Fault::AfterCommit));
-            poll_fn(|cx| {
-                let poll = work.as_mut().poll(cx);
-                if control.triggered.get().is_some()
-                    && poll.is_pending()
-                    && matches!(fault, Fault::AfterWrite | Fault::AfterCommit)
-                {
-                    // Drop the whole session operation at the durable boundary.
-                    Poll::Ready(Ok(()))
-                } else {
-                    poll
-                }
-            })
-            .await
-        });
-        control.armed.take();
-        if control.triggered.take().is_none() {
-            result?;
-            return Err(format!("missed fault {fault:?}"));
-        }
-        match fault {
-            Fault::AfterWrite | Fault::AfterCommit => {
-                result?;
-                self.reopen(peer)
-            }
-            _ if result.as_ref().err().map(String::as_str) == Some(INJECTED) => Ok(()),
-            _ => Err(format!("unexpected fault result {result:?}")),
-        }
+    pub fn retry(&self, peer: usize) -> Result<()> {
+        self.clock.run(self.devices[peer].retry_transfer())
     }
 
     pub fn files(&self, peer: usize) -> BTreeMap<String, Vec<u8>> {
@@ -261,6 +243,13 @@ impl World {
 
     pub fn cursor(&self) -> u64 {
         self.remote.borrow().cursor
+    }
+
+    pub fn cursors_aligned(&self) -> bool {
+        let remote = self.cursor();
+        self.devices
+            .iter()
+            .all(|d| d.store.cursor_value() == remote)
     }
 
     pub fn stale_rejections(&self) -> usize {
@@ -279,119 +268,49 @@ impl World {
     }
 
     pub fn verify_store(&self, peer: usize) -> Result<BTreeMap<String, String>> {
-        let files = self
-            .files(peer)
-            .into_iter()
-            .map(|(p, b)| (p, crate::digest(&b)))
+        let device = &self.devices[peer];
+        let files = device.vault.files.borrow();
+        let hashes = files
+            .iter()
+            .map(|(path, file)| (path.clone(), crate::digest(&file.bytes)))
             .collect();
-        let store = &self.devices[peer].store;
-        store.verify(&files, self.cursor())?;
-        store.verify_heads(&self.remote.borrow().heads()?)?;
-        crate::admission::checked(&self.devices[peer])?;
-        Ok(store.identities())
+        device.store.verify(&hashes, self.cursor())?;
+        device
+            .store
+            .verify_heads(&self.remote.borrow().heads()?, &files)?;
+        crate::admission::checked(device)?;
+        Ok(device.store.identities())
     }
 }
 
 impl Device {
-    // A newer commit can retire a root between listing and GET. Re-list from
-    // the durable cursor, including when resuming a cancelled installation.
     async fn sync(&self, upload: bool) -> Result<()> {
-        let mut pull_first = false;
+        self.run_transfer(if upload { Request::Push } else { Request::Pull })
+            .await
+    }
+
+    async fn retry_transfer(&self) -> Result<()> {
+        self.run_transfer(Request::Retry).await
+    }
+
+    // A newer commit can retire a root between listing and GET. Permit
+    // the scheduler's retry only with evidence of a newer remote version,
+    // and never twice at the same stalled cursor pair.
+    async fn run_transfer(&self, mut request: Request) -> Result<()> {
         let mut last_retry = None;
         loop {
-            let result = self.drain(upload && !pull_first).await;
-            match result {
-                Err(e) if e == "invalid_reference" => {
-                    // Several writers can each retire a different version.
-                    // Re-list only while behind, and never retry the same
-                    // stalled cursor pair. A successful pull still owes a push.
+            match self.transfer(request).await {
+                Err(e) if e.retired_reference() => {
                     let remote = self.remote.borrow().cursor;
                     let local = self.store.cursor_value();
                     if local >= remote || last_retry.is_some_and(|p| (remote, local) <= p) {
                         return Err(e);
                     }
                     last_retry = Some((remote, local));
-                    pull_first = true;
-                }
-                Ok(()) if pull_first && upload => {
-                    pull_first = false;
+                    request = Request::Retry;
                 }
                 other => return other,
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn scan_reopens_the_listing_if_a_watcher_wins_the_race() -> Result<()> {
-        let world = World::new(2, |ids| ids[0])?;
-        let device = &world.devices[0];
-        device.vault.put("a.md", b"first".to_vec());
-        let summary = world.clock.run(async {
-            let mut scan = std::pin::pin!(device.scan());
-            assert!(futures_util::poll!(&mut scan).is_pending());
-            device.vault.put("a.md", b"after save".to_vec());
-            device.observe("a.md", Change::Create).await?;
-            device.vault.put("b.md", b"new".to_vec());
-            scan.await
-        })?;
-        assert_eq!(summary.files_scanned, 2);
-        assert_eq!(device.stats().borrow().list_pages, 2);
-        world.push(0)?;
-        world.pull_all()?;
-        assert_eq!(world.verify_store(0)?, world.verify_store(1)?);
-        assert_eq!(
-            world.devices[1].vault.file("a.md")?.bytes.as_slice(),
-            b"after save"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn lost_acknowledgement_cannot_roll_back_a_later_commit() -> Result<()> {
-        let mut world = World::new(2, |ids| ids[0])?;
-        world.write(0, "first.md", b"first".to_vec())?;
-        world.interrupt(0, Fault::AfterCommit)?;
-        world.write(1, "second.md", b"second".to_vec())?;
-        world.push(1)?;
-        assert_eq!(world.cursor(), 2);
-        world.push(0)?;
-        assert_eq!(world.cursor(), 2);
-        world.pull_all()?;
-        assert_eq!(world.verify_store(0)?, world.verify_store(1)?);
-        Ok(())
-    }
-
-    #[test]
-    fn api_rejects_missing_upload_without_creating_a_head() -> Result<()> {
-        let world = World::new(2, |ids| ids[0])?;
-        let remote = world.remote.borrow();
-        let engine = remote.engine.as_ref().unwrap();
-        let peer = &world.devices[0];
-        let mutation = peer.next_id();
-        let request = json!({
-            "mutationId": mutation,
-            "entryId": peer.next_id(),
-            "baseRevision": 0,
-            "op": "upsert",
-            "transferId": mutation,
-            "contentRef": {"rootKind": "block", "rootId": peer.next_id()},
-            "encryptedMetadata": json!({
-                "version": 2, "nonce": "AAECAwQFBgcICQoL", "ciphertext": "dGVzdA=="
-            }).to_string()
-        });
-        let result = engine.call(
-            peer.peer,
-            json!({"op":"commit","data":{"mutations":[request]}}),
-        )?;
-        assert_eq!(result["results"][0]["code"], "invalid_upload");
-        assert_eq!(result["cursor"], 0);
-        assert!(engine.heads()?.is_empty());
-        Ok(())
     }
 }

@@ -1,12 +1,13 @@
 //! Indexed host for the production store plans. Avoid copying or scanning a
 //! whole vault for a point lookup or a single-row transaction.
-use crate::{Metrics, Result};
+use crate::{Error, Metrics, Result};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
 };
 use sync_runtime::{SessionStore, application::pull::PullStore, coordinator, pull::Marker};
+use sync_vault_store::connection::{self, Connection};
 use sync_vault_store::{Lookup, Plan, Record, ScanFields, Status, Tables, Writes};
 
 #[derive(Clone, Default)]
@@ -43,7 +44,7 @@ impl Index {
             Lookup::LocalPath(path) => single(self.local.get(path)),
             Lookup::RemotePath(path) => single(self.remote.get(path)),
             Lookup::MutationId(id) => single(self.mutations.get(id)),
-            Lookup::Pending { limit, exclude } => {
+            Lookup::Pending { limit, exclude, .. } => {
                 let excluded: HashSet<_> = exclude.iter().collect();
                 self.pending
                     .iter()
@@ -155,6 +156,8 @@ impl Index {
 struct State {
     db: RefCell<Index>,
     cursor: Cell<u64>,
+    local: String,
+    remote: RefCell<Option<String>>,
     metrics: Metrics,
 }
 
@@ -162,6 +165,12 @@ struct State {
 pub struct Store(Rc<State>);
 
 impl Store {
+    pub(crate) fn new(local: String) -> Self {
+        Self(Rc::new(State {
+            local,
+            ..State::default()
+        }))
+    }
     pub fn copy_from(&self, other: &Self) {
         *self.0.db.borrow_mut() = other.0.db.borrow().clone();
         self.0.cursor.set(other.cursor_value());
@@ -196,6 +205,108 @@ impl Store {
         }
         Ok(())
     }
+    // Use only an already published file as a history reference. A
+    // pending delete, unpublished draft or stale watcher snapshot is not
+    // enough to identify a new file that now occupies the same name.
+    #[cfg(feature = "correctness")]
+    pub(crate) fn published_id(&self, path: &str, bytes: &[u8]) -> Option<String> {
+        let db = self.0.db.borrow();
+        let id = db.local.get(path)?;
+        let record = db.entries.get(id)?;
+        (record.base_revision > 0
+            && !record.dirty
+            && !record.has_pending()
+            && record.local_path.as_deref() == Some(path)
+            && record.remote_path.as_deref() == Some(path)
+            && record.state().remote_matches_live_v3_base()
+            && record.base_hash.as_ref() == Some(&crate::digest(bytes)))
+        .then(|| id.clone())
+    }
+
+    #[cfg(feature = "correctness")]
+    pub(crate) fn tracked(&self, path: &str) -> bool {
+        self.0.db.borrow().local.contains_key(path)
+    }
+
+    // A scan can still follow a missed move when its bytes identify the
+    // file. The timeline gives each private save distinct contents.
+    #[cfg(feature = "correctness")]
+    pub(crate) fn matching_source(&self, id: &str, bytes: &[u8]) -> Option<String> {
+        let db = self.0.db.borrow();
+        let record = db.entries.get(id)?;
+        if record.local_hash.as_ref() != Some(&crate::digest(bytes)) {
+            return None;
+        }
+        record.local_path.clone()
+    }
+
+    #[cfg(feature = "correctness")]
+    pub(crate) fn local_state(&self, path: &str) -> Option<sync_vault_store::StateRow> {
+        let db = self.0.db.borrow();
+        db.entries.get(db.local.get(path)?).map(|r| r.state())
+    }
+
+    #[cfg(feature = "correctness")]
+    fn tracked_upload(record: &Record) -> Option<sync_vault_store::PendingRow> {
+        let state = record.state();
+        if !state.matches_upload(crate::device::vault_id()) {
+            return None;
+        }
+        state.dirty.filter(|edit| {
+            edit.op == sync_content::Operation::Upsert
+                && edit.v3.is_some()
+                && edit.blocked.is_none()
+        })
+    }
+
+    #[cfg(feature = "correctness")]
+    pub(crate) fn unconfirmed_upload(&self, path: &str) -> Option<(String, String)> {
+        use sync_vault_store::UploadPhase::{Committing, Sending};
+        let db = self.0.db.borrow();
+        let id = db.local.get(path)?;
+        let edit = Self::tracked_upload(db.entries.get(id)?)?;
+        matches!(edit.upload_phase(), Some(Sending | Committing))
+            .then_some((id.clone(), edit.mutation_id))
+    }
+
+    // A move can interrupt sending or a commit awaiting its receipt.
+    // Only the runtime reopening that exact mutation authorizes one retry.
+    #[cfg(feature = "correctness")]
+    pub(crate) fn take_reopened(&self, moved: &mut BTreeMap<String, String>) -> bool {
+        use sync_vault_store::UploadPhase::{Committing, Sending};
+        let db = self.0.db.borrow();
+        let mut reopened = false;
+        moved.retain(|id, mutation| {
+            let Some(edit) = db.entries.get(id).and_then(Self::tracked_upload) else {
+                return false;
+            };
+            if edit.mutation_id != *mutation {
+                return false;
+            }
+            reopened |= edit.queued_block() && edit.upload_attempt().is_none();
+            matches!(edit.upload_phase(), Some(Sending | Committing))
+        });
+        reopened
+    }
+
+    // A watcher may request a rescan without replacing the live upload
+    // journal. A later drain must first cancel that exact upload.
+    #[cfg(feature = "correctness")]
+    pub(crate) fn dispatched_move_from(&self, path: &str) -> bool {
+        let db = self.0.db.borrow();
+        let Some(record) = db.remote.get(path).and_then(|id| db.entries.get(id)) else {
+            return false;
+        };
+        let state = record.state();
+        state.base.path.as_deref() == Some(path)
+            && state
+                .local
+                .as_ref()
+                .and_then(|l| l.live_path())
+                .is_some_and(|name| name != path)
+            && (state.sending() || state.committing())
+    }
+
     #[cfg(feature = "correctness")]
     pub(crate) fn identities(&self) -> BTreeMap<String, String> {
         self.0
@@ -209,16 +320,31 @@ impl Store {
     }
 
     #[cfg(feature = "correctness")]
-    pub(crate) fn verify_heads(&self, heads: &[serde_json::Value]) -> Result<()> {
+    pub(crate) fn verify_heads(
+        &self,
+        heads: &[serde_json::Value],
+        files: &BTreeMap<String, crate::vault::File>,
+    ) -> Result<()> {
         let db = self.0.db.borrow();
         let mut live = 0;
+        let mut seen = HashSet::new();
         for head in heads {
-            live += usize::from(head["deleted"] == false);
             let id = head["entryId"].as_str().ok_or("Invalid entry ID")?;
+            if !seen.insert(id) {
+                return Err("Duplicate server entry".into());
+            }
+            let deleted = head["deleted"].as_bool().ok_or("Missing deletion flag")?;
+            if deleted
+                && (head.get("contentRef") != Some(&serde_json::Value::Null)
+                    || head.get("rootCipherBytes") != Some(&serde_json::Value::Null))
+            {
+                return Err("Invalid server tombstone".into());
+            }
+            live += usize::from(!deleted);
             // An offline peer can first learn of a private file after it is
             // already deleted. Unknown tombstones intentionally have no row.
             let Some(row) = db.entries.get(id) else {
-                if head["deleted"] == true {
+                if deleted {
                     continue;
                 }
                 return Err("Missing live server entry".into());
@@ -226,14 +352,63 @@ impl Store {
             if !row.remote_known
                 || row.remote_revision != row.base_revision
                 || head["revision"] != row.remote_revision
-                || head["deleted"] != row.remote_deleted
+                || deleted != row.remote_deleted
                 || row.base_deleted != row.remote_deleted
             {
                 return Err("Server revision mismatch".into());
             }
+            if !deleted {
+                Self::verify_content(row, head, files)?;
+            }
         }
         if live != db.entries.values().filter(|r| !r.remote_deleted).count() {
             return Err("Unexpected local entry without a server head".into());
+        }
+        Ok(())
+    }
+
+    // A correct digest alone cannot reveal a stale byte count or an
+    // incorrect root that would break the next edit or download.
+    #[cfg(feature = "correctness")]
+    fn verify_content(
+        row: &Record,
+        head: &serde_json::Value,
+        files: &BTreeMap<String, crate::vault::File>,
+    ) -> Result<()> {
+        use sync_content::{
+            ContentRef,
+            v3::{MAX_INDEX_CIPHER, OVERHEAD},
+        };
+
+        let info = row.remote_v3.as_ref().ok_or("Missing V3 metadata")?;
+        let file = row
+            .local_path
+            .as_ref()
+            .and_then(|path| files.get(path))
+            .ok_or("Missing installed file")?;
+        let length = file.bytes.len();
+        let size = head["rootCipherBytes"]
+            .as_u64()
+            .ok_or("Missing root size")?;
+        let valid_size = match info.content_ref {
+            Some(ContentRef::Block(_)) => size == (length + OVERHEAD) as u64,
+            Some(ContentRef::Manifest(_)) => {
+                (OVERHEAD as u64 + 1..=MAX_INDEX_CIPHER as u64).contains(&size)
+            }
+            _ => false,
+        };
+        if !row.local_known
+            || row.local_deleted
+            || row.base_path != row.remote_path
+            || row.local_v3 != row.remote_v3
+            || row.base_v3 != row.remote_v3
+            || !info.uses_key(sync_runtime::VAULT_KEY_VERSION)
+            || !valid_size
+            || head["contentRef"] != serde_json::json!(info.content_ref)
+            || info.length != Some(length as u64)
+            || row.local_size.is_some_and(|size| size != length as f64)
+        {
+            return Err(format!("Installed V3 content mismatch for {}", row.entry_id).into());
         }
         Ok(())
     }
@@ -257,7 +432,7 @@ impl Store {
                 db.parts.len(),
                 db.entries.len(),
                 files.len()
-            ));
+            ).into());
         }
         for row in db.entries.values() {
             if row.remote_deleted
@@ -284,7 +459,7 @@ impl Store {
 }
 
 impl Tables for Store {
-    type Error = String;
+    type Error = Error;
     async fn read(&self, lookups: &[Lookup]) -> Result<Vec<Vec<Record>>> {
         let db = self.0.db.borrow();
         let rows: Vec<_> = lookups.iter().map(|q| db.find(q)).collect();
@@ -348,19 +523,46 @@ impl Tables for Store {
     }
 }
 
+impl connection::Store for Store {
+    type Error = Error;
+    fn invalid(message: &str) -> Error {
+        message.into()
+    }
+    async fn read(&self) -> Result<Option<Connection>> {
+        Ok(self.0.remote.borrow().as_ref().map(|remote| Connection {
+            local_vault_id: self.0.local.clone(),
+            remote_vault_id: remote.clone(),
+            last_pulled_cursor: self.cursor_value(),
+        }))
+    }
+    async fn local_id(&self) -> Result<String> {
+        Ok(self.0.local.clone())
+    }
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn write(&self, value: &Connection) -> Result<()> {
+        if value.local_vault_id != self.0.local || value.last_pulled_cursor != self.cursor_value() {
+            return Err("Invalid simulated vault binding".into());
+        }
+        self.0.remote.replace(Some(value.remote_vault_id.clone()));
+        Ok(())
+    }
+}
+
 impl SessionStore for Store {
-    type Error = String;
-    fn missing() -> String {
+    type Error = Error;
+    fn missing() -> Error {
         "Missing store".into()
     }
-    fn changed() -> String {
+    fn changed() -> Error {
         "Store changed".into()
     }
-    fn tables(&self) -> &impl Tables<Error: Into<String>> {
+    fn tables(&self) -> &impl Tables<Error: Into<Error>> {
         self
     }
     fn deferred(&self) -> bool {
-        !self.0.db.borrow().markers.is_empty()
+        true
     }
     async fn has_write_journals(&self) -> Result<bool> {
         Ok(!self.0.db.borrow().installing.is_empty())
@@ -406,7 +608,7 @@ impl PullStore for Store {
 }
 
 impl coordinator::Store for Store {
-    type Error = String;
+    type Error = Error;
     async fn owner(&self, path: &str) -> Result<Option<String>> {
         Ok(self.0.db.borrow().local.get(path).cloned())
     }
@@ -419,10 +621,40 @@ impl coordinator::Store for Store {
             .get(entry)
             .and_then(|r| r.local_path.clone()))
     }
-    fn stale(&self) -> String {
-        "Stale file".into()
+    fn stale(&self) -> Error {
+        Error::StaleFile
     }
-    fn changed(&self, error: &String) -> bool {
-        error == "Stale file"
+    fn changed(&self, error: &Error) -> bool {
+        matches!(error, Error::StaleFile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_storage_is_available_before_the_first_marker_and_after_the_last() -> Result<()> {
+        use futures_util::FutureExt;
+        async {
+            let store = Store::default();
+            assert!(store.deferred());
+            let marker = Marker {
+                entry_id: "00000000-0000-4000-8000-000000000002".into(),
+                path: "note.md".into(),
+                revision: 2,
+            };
+            let ids = [marker.entry_id.clone()];
+            store.save_selection(&[marker]).await?;
+            let reopened = Store::default();
+            reopened.copy_from(&store);
+            assert_eq!(reopened.marked(&ids).await?, [true]);
+            reopened.remove(&ids).await?;
+            assert!(reopened.deferred());
+            assert_eq!(reopened.marked(&ids).await?, [false]);
+            Ok(())
+        }
+        .now_or_never()
+        .expect("in-memory store is synchronous")
     }
 }

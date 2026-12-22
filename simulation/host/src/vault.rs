@@ -1,13 +1,14 @@
-use crate::{Metrics, Result, clock::Clock};
+use crate::{Error, Metrics, Result, clock::Clock};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
 };
+use sync_content::v3::{Id, Revision};
 use sync_vault_io::{Expected, Writer};
 use sync_vault_store::Stat;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct File {
     pub bytes: Rc<Vec<u8>>,
     mtime: u64,
@@ -23,6 +24,11 @@ impl File {
 
 pub struct Vault {
     pub files: RefCell<BTreeMap<String, File>>,
+    // Like the native adapter, retain removes under the exact journal
+    // revision. Captures survive a restart and never appear in a listing.
+    captures: RefCell<BTreeMap<(Id, u64), File>>,
+    #[cfg(all(test, feature = "correctness"))]
+    pub capture_next_move: Cell<bool>,
     sequence: Cell<u64>,
     clock: Clock,
     stats: Metrics,
@@ -32,6 +38,9 @@ impl Vault {
     pub fn new(clock: Clock, stats: Metrics) -> Self {
         Self {
             files: RefCell::default(),
+            captures: RefCell::default(),
+            #[cfg(all(test, feature = "correctness"))]
+            capture_next_move: Cell::default(),
             sequence: Cell::default(),
             clock,
             stats,
@@ -39,6 +48,9 @@ impl Vault {
     }
     pub fn copy_from(&self, other: &Self) {
         *self.files.borrow_mut() = other.files.borrow().clone();
+        self.captures
+            .borrow_mut()
+            .clone_from(&other.captures.borrow());
         self.sequence.set(other.sequence.get());
     }
     // External user edits and setup only. Sync writes go through Writer.
@@ -57,13 +69,130 @@ impl Vault {
             .borrow()
             .get(path)
             .cloned()
-            .ok_or_else(|| "Missing file".into())
+            .ok_or_else(|| Error::MissingFile(path.into()))
     }
     pub async fn stat(&self, path: &str) -> Option<Stat> {
         self.stats.borrow_mut().stat_calls += 1;
         self.clock.stat().await;
         self.files.borrow().get(path).map(File::stat)
     }
+    async fn read_snapshot(&self, file: &File) {
+        self.clock.disk(file.bytes.len(), false).await;
+        let mut stats = self.stats.borrow_mut();
+        stats.read_calls += 1;
+        stats.read_bytes += file.bytes.len();
+    }
+
+    // The listing and the bytes it prices must describe the same file.
+    // An external save may win while the reader waits for either admission
+    // or disk I/O. Never read a larger allocation under the old grant.
+    pub async fn read_listed(&self, path: &str, expected: Stat) -> Option<Rc<Vec<u8>>> {
+        let file = self.files.borrow().get(path)?.clone();
+        let stat = file.stat();
+        if stat.size != expected.size || stat.mtime != expected.mtime {
+            return None;
+        }
+        #[cfg(all(test, feature = "correctness"))]
+        self.clock.1.pause(crate::harness::Boundary::Reading).await;
+        self.read_snapshot(&file).await;
+        (self.files.borrow().get(path) == Some(&file)).then_some(file.bytes)
+    }
+
+    pub(crate) fn has_displacement_capture(&self, mutation: Id) -> bool {
+        self.captures.borrow().contains_key(&(mutation, 0))
+    }
+
+    pub async fn move_verified(
+        &self,
+        from: &str,
+        to: Option<&str>,
+        hash: &str,
+        revision: Revision,
+        limit: u64,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        if self.protected(from)? || self.protected(to.unwrap_or(from))? {
+            return Ok(false);
+        }
+        let key = (revision.entry_id, revision.revision);
+        let restore = to == Some(from);
+        let destination = to.filter(|_| !restore);
+        self.stat(from).await;
+        if let Some(path) = destination {
+            self.stat(path).await;
+        }
+        // A staged displacement can restart with either name reused.
+        let captured = destination.is_some()
+            && revision.revision == 0
+            && self.captures.borrow().contains_key(&key);
+        let inspect = || {
+            let original = if captured {
+                self.captures.borrow().get(&key).cloned()
+            } else {
+                self.files.borrow().get(from).cloned()
+            };
+            let moved = match destination {
+                Some(path) => self.files.borrow().get(path).cloned(),
+                None => self.captures.borrow().get(&key).cloned(),
+            };
+            (original, moved)
+        };
+        let before = inspect();
+        let (file, replay) = match &before {
+            (Some(source), None) if !restore => (source, false),
+            (None, Some(saved)) => (saved, !restore),
+            _ => return Ok(false),
+        };
+        if file.bytes.len() as u64 > limit {
+            return Ok(false);
+        }
+        // The adapters verify the captured file, restoring it on mismatch.
+        // Here immutable files let us check both names at publication instead.
+        self.read_snapshot(file).await;
+        if crate::digest(&file.bytes) != hash {
+            return Ok(false);
+        }
+        check()?;
+        if inspect() != before {
+            return Ok(false);
+        }
+        if replay {
+            return Ok(true);
+        }
+        #[cfg(feature = "correctness")]
+        self.clock
+            .boundary(crate::harness::Fault::WriteError)
+            .await?;
+        if restore {
+            let saved = self.captures.borrow_mut().remove(&key).unwrap();
+            self.files.borrow_mut().insert(from.into(), saved);
+        } else {
+            let original = if captured {
+                self.captures.borrow_mut().remove(&key).unwrap()
+            } else {
+                self.files.borrow_mut().remove(from).unwrap()
+            };
+            if let Some(path) = destination {
+                #[cfg(all(test, feature = "correctness"))]
+                if self.capture_next_move.take() {
+                    self.captures.borrow_mut().insert(key, original);
+                    self.clock
+                        .boundary(crate::harness::Fault::AfterWrite)
+                        .await?;
+                    return Ok(false);
+                }
+                self.files.borrow_mut().insert(path.into(), original);
+            } else {
+                self.captures.borrow_mut().insert(key, original);
+            }
+        }
+        #[cfg(feature = "correctness")]
+        self.clock
+            .boundary(crate::harness::Fault::AfterWrite)
+            .await?;
+        Ok(true)
+    }
+
     async fn publish(&self, path: &str, bytes: &[u8], expected: Option<&[u8]>) -> Result<bool> {
         self.clock.disk(bytes.len(), true).await;
         if self
@@ -80,16 +209,22 @@ impl Vault {
             .boundary(crate::harness::Fault::WriteError)
             .await?;
         self.put(path, bytes.to_vec());
+        #[cfg(all(test, feature = "correctness"))]
+        self.clock.1.published(path).await;
         #[cfg(feature = "correctness")]
         self.clock
             .boundary(crate::harness::Fault::AfterWrite)
             .await?;
         let mut stats = self.stats.borrow_mut();
         // A replayed completion may refer to a file published before the stop.
-        if expected.is_none()
-            && let Some(start) = stats.resumed_at.take()
-        {
-            stats.resume_to_first_file_ms = Some(self.clock.elapsed() - start);
+        if expected.is_none() {
+            let now = self.clock.elapsed();
+            if stats.track_creates {
+                stats.complete(path, now);
+            }
+            if let Some(start) = stats.resumed_at.take() {
+                stats.resume_to_first_file_ms = Some(now - start);
+            }
         }
         stats.write_calls += 1;
         stats.written_bytes += bytes.len();
@@ -98,10 +233,10 @@ impl Vault {
 }
 
 impl Writer for Vault {
-    type Error = String;
+    type Error = Error;
     type Bytes = Vec<u8>;
     type Text = String;
-    fn invalid(message: &str) -> String {
+    fn invalid(message: &str) -> Error {
         message.into()
     }
     fn protected(&self, path: &str) -> Result<bool> {
@@ -118,10 +253,7 @@ impl Writer for Vault {
     }
     async fn read(&self, path: &str) -> Result<Vec<u8>> {
         let file = self.file(path)?;
-        self.clock.disk(file.bytes.len(), false).await;
-        let mut stats = self.stats.borrow_mut();
-        stats.read_calls += 1;
-        stats.read_bytes += file.bytes.len();
+        self.read_snapshot(&file).await;
         Ok(file.bytes.as_ref().clone())
     }
     async fn create(&self, path: &str, bytes: &Vec<u8>, _: &str) -> Result<Option<bool>> {

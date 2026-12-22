@@ -8,7 +8,7 @@ import { createReport, generatedDirectories, nativeBuildArgs, options, root, sav
 import { assertComparable, renderReport, successful, type Report, type Comparison } from "./report";
 import { checkoutReportPath, runComparisonSample } from "./comparison-sample";
 import { simulate } from "./simulation";
-import { simulationHost, simulationAdapter, simulationBuildArgs, stageSimulation } from "./simulation-build";
+import { simulationHost, simulationBuildArgs, stageSimulation } from "./simulation-build";
 import { workerTimeoutMs } from "./profiles";
 
 const abort = new AbortController();
@@ -99,7 +99,7 @@ async function main() {
     for (const folder of ["benchmarks/sync", "packages/sync-testkit", ...(simulation ? [simulationHost] : [])]) await cp(join(root, folder), join(frozen, folder), {
       recursive: true, filter: source => !generatedDirectories.has(basename(source)),
     });
-    if (simulation) for (const file of [simulationAdapter, "Cargo.toml", "Cargo.lock"]) {
+    if (simulation) for (const file of ["Cargo.toml", "Cargo.lock"]) {
       await cp(join(root, file), join(frozen, file));
     }
     const identities: Report["source"][] = [];
@@ -169,7 +169,7 @@ async function main() {
           const result = simulation
             ? await simulate(checkouts[side], config.groups[s].scenario, sample < 0, abort.signal)
             : await runComparisonSample(temporary, expected, sample < 0, output =>
-              command(process.execPath, ["--import", "tsx", "src/comparison-cli.ts",
+              command(process.execPath, ["--no-env-file", "src/comparison-cli.ts",
                 join(temporary, side ? "candidate-template" : "base-template"), String(s), output],
                 join(checkouts[side], "benchmarks/sync"), { timeoutMs: 4 * workerTimeoutMs(config.groups[s].scenario) }));
           timings[side].wallMs += performance.now() - sampleStart;

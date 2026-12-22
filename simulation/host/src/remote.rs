@@ -1,6 +1,6 @@
 //! In-process peer for the V3 operations exercised by the scenarios. It sees
 //! public revisions and encrypted objects only. Unexpected routes fail closed.
-use crate::{Device, Result, clock::Lane, digest};
+use crate::{Device, Error, Result, clock::Lane, digest};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -23,11 +23,25 @@ pub struct Remote {
     pub(crate) engine: Option<crate::server::Server>,
     #[cfg(feature = "correctness")]
     pub stale_rejections: usize,
+    #[cfg(feature = "correctness")]
+    pub(crate) subscribers: crate::session::network::Subscribers,
     by_entry: HashMap<String, u64>,
     heads: BTreeMap<u64, Value>,
     objects: HashMap<String, Vec<u8>>,
     transfers: HashMap<String, Value>,
     members: HashMap<String, Vec<Value>>,
+}
+
+#[cfg(feature = "correctness")]
+fn broadcast_cursor(reply: &Value) -> Result<Option<u64>> {
+    match reply.get("broadcastCursor") {
+        Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| "invalid broadcast cursor".into()),
+        None => Err("missing broadcast cursor".into()),
+    }
 }
 
 fn json_size(value: &impl serde::Serialize) -> usize {
@@ -330,7 +344,7 @@ impl Remote {
             ("GET", ["transfers", transfer]) => self
                 .transfers
                 .get(*transfer)
-                .ok_or("upload_not_found")?
+                .ok_or_else(|| Error::Http("upload_not_found".into()))?
                 .clone(),
             ("PUT", ["roots", _, "reads", _]) => json!({}),
             ("DELETE", ["roots", _, "reads", _]) => return Ok(Reply::Empty),
@@ -346,7 +360,7 @@ impl Remote {
                     .map(|item| json!({"blobId":item["blobId"],"kind":item["kind"],"sizeBytes":item["sizeBytes"]})).collect();
                 json!({"parentId":parent,"children":children,"after":after})
             }
-            _ => return Err(format!("Unsupported {} endpoint", req.method())),
+            _ => return Err(format!("Unsupported {} endpoint", req.method()).into()),
         };
         Ok(Reply::Json(value))
     }
@@ -378,6 +392,11 @@ impl Device {
             // different device has committed a newer head in the meantime.
             let acknowledged = reply["cursor"].as_u64().ok_or("missing server cursor")?;
             remote.cursor = remote.cursor.max(acknowledged);
+            // Follow the server's broadcast decision independently of the
+            // sender's receipt, even if the reply is lost in transit.
+            if let Some(cursor) = broadcast_cursor(&reply)? {
+                remote.subscribers.publish(self.peer, cursor);
+            }
             remote.stale_rejections += stale(&reply);
             return Ok(reply);
         }
@@ -401,7 +420,7 @@ impl Device {
             let reply = server.http(self.peer, request, body);
             remote.stale_rejections += match &reply {
                 Ok((_, Reply::Json(value))) => stale(value),
-                Err(e) if e == "stale_revision" => 1,
+                Err(e) if e.code() == Some("stale_revision") => 1,
                 _ => 0,
             };
             return reply;
@@ -427,10 +446,12 @@ impl Device {
         self.clock
             .request(json_size(request), json_size(&page))
             .await;
-        serde_json::from_value(page).map_err(|e| e.to_string())
+        serde_json::from_value(page).map_err(|e| e.to_string().into())
     }
 
     pub async fn commit_items(&self, items: &[V3Mutation<'_>]) -> Result<BatchReply> {
+        #[cfg(feature = "correctness")]
+        self.clock.1.pause(crate::harness::Boundary::Commit).await;
         let messages = serde_json::to_value(items).map_err(|e| e.to_string())?;
         self.clock.request(json_size(&messages), 0).await;
         #[cfg(feature = "correctness")]
@@ -457,14 +478,14 @@ impl Device {
                 .first_note_commit_ack_ms
                 .get_or_insert(self.clock.elapsed());
         }
-        serde_json::from_value(result).map_err(|e| e.to_string())
+        serde_json::from_value(result).map_err(|e| e.to_string().into())
     }
 }
 
 impl http::Host for Device {
     type Bytes = Vec<u8>;
-    type Error = String;
-    fn invalid(message: &'static str) -> String {
+    type Error = Error;
+    fn invalid(message: &'static str) -> Error {
         message.into()
     }
     async fn execute(
@@ -488,6 +509,10 @@ impl http::Host for Device {
                 stats.download_requests += 1;
             }
         }
+        #[cfg(feature = "correctness")]
+        if body.is_some() {
+            self.clock.1.pause(crate::harness::Boundary::Upload).await;
+        }
         let upload = body.map_or_else(|| request.json_body().map_or(0, str::len), Vec::len);
         self.clock.request(upload, 0).await;
         #[cfg(feature = "correctness")]
@@ -495,6 +520,14 @@ impl http::Host for Device {
             .boundary(crate::harness::Fault::NetworkError)
             .await?;
         let (status, reply) = self.transfer_reply(request, body)?;
+        #[cfg(feature = "correctness")]
+        if matches!(reply, Reply::Ciphertext(_)) {
+            self.clock.1.pause(crate::harness::Boundary::Download).await;
+        }
+        #[cfg(all(test, feature = "correctness"))]
+        if body.is_some() {
+            self.clock.1.pause(crate::harness::Boundary::Uploaded).await;
+        }
         let size = match &reply {
             Reply::Empty => 0,
             Reply::Ciphertext(bytes) => bytes.len(),
@@ -534,4 +567,20 @@ fn stale(reply: &Value) -> usize {
         .flatten()
         .filter(|r| r["code"] == "stale_revision")
         .count()
+}
+
+#[cfg(all(test, feature = "correctness"))]
+#[test]
+fn acknowledgements_and_broadcasts_have_independent_cursors() -> Result<()> {
+    assert_eq!(
+        broadcast_cursor(&json!({"cursor": 3, "broadcastCursor": null}))?,
+        None
+    );
+    assert_eq!(
+        broadcast_cursor(&json!({"cursor": 3, "broadcastCursor": 3}))?,
+        Some(3)
+    );
+    assert!(broadcast_cursor(&json!({"cursor": 3})).is_err());
+    assert!(broadcast_cursor(&json!({"cursor": 3, "broadcastCursor": false})).is_err());
+    Ok(())
 }

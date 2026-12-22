@@ -2,7 +2,7 @@
 //! rename/delete checks. Unique lines survive either a merge or a conflict.
 use super::{Files, Random, Result, World};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use sync_simulation_host::harness::{Activity, Event, Fault, Step};
 
 const SHARED: [&str; 2] = ["team.md", "ideas.md"];
@@ -19,8 +19,10 @@ pub struct Timed {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum Action {
     Create(u8),
+    Reuse(u8),
     Save(u8),
     Move,
+    MoveBack,
     Delete,
     Append(usize, u8),
     Disconnect,
@@ -34,6 +36,9 @@ enum Action {
 pub fn generate(peers: usize, rng: &mut Random, race_edits: bool) -> Vec<Timed> {
     use Action::*;
     let mut exists = vec![false; peers];
+    // A move vacates one name. Reusing it blocks all further moves back
+    // through that name, even if the current private file is later deleted.
+    let mut vacant = vec![0usize; peers];
     let mut offline = vec![false; peers];
     let faults = [
         Fault::NetworkError,
@@ -53,13 +58,24 @@ pub fn generate(peers: usize, rng: &mut Random, race_edits: bool) -> Vec<Timed> 
                 3 | 4 => Arm(faults[rng.pick(faults.len())], rng.pick(3) as u8),
                 5 | 6 => Pull,
                 7 => Push,
-                8 if exists[peer] => Move,
+                8 if exists[peer] => {
+                    vacant[peer] += 1;
+                    Move
+                }
                 9 if exists[peer] => {
                     exists[peer] = false;
                     Delete
                 }
-                16..=19 => Create(index as u8),
                 10..=13 => Append(rng.pick(SHARED.len()), index as u8),
+                14 if exists[peer] && vacant[peer] > 0 => {
+                    vacant[peer] -= 1;
+                    MoveBack
+                }
+                15 if exists[peer] && vacant[peer] > 0 => {
+                    vacant[peer] = 0;
+                    Reuse(index as u8)
+                }
+                16..=19 => Create(index as u8),
                 _ => {
                     exists[peer] = true;
                     Save(index as u8)
@@ -99,24 +115,40 @@ impl Model {
                         }
                         Event::Append(SHARED[slot].into(), format!("{line}\n").into_bytes())
                     }
-                    Action::Create(tag) => {
-                        let path = format!("inbox/{i}-{tag}.md");
+                    Action::Create(tag) | Action::Reuse(tag) => {
+                        let reuse = matches!(step.action, Action::Reuse(_));
+                        let path = if reuse {
+                            self.private.get(name)?;
+                            name.strip_prefix("moved/")?.to_owned()
+                        } else {
+                            format!("inbox/{i}-{tag}.md")
+                        };
                         let bytes = format!("new {i} {tag}\n").into_bytes();
                         if self.private.insert(path.clone(), bytes.clone()).is_some() {
                             return None;
                         }
-                        Event::Create(path, bytes)
+                        if reuse {
+                            Event::Reuse(path, bytes)
+                        } else {
+                            Event::Create(path, bytes)
+                        }
                     }
                     Action::Save(tag) => {
                         let bytes = format!("peer {i} private {tag}\n").into_bytes();
                         self.private.insert(name.clone(), bytes.clone());
                         Event::Save(name.clone(), bytes)
                     }
-                    Action::Move => {
+                    Action::Move | Action::MoveBack => {
                         let bytes = self.private.remove(name)?;
                         let old = name.clone();
-                        *name = format!("moved/{old}");
-                        self.private.insert(name.clone(), bytes);
+                        *name = if matches!(step.action, Action::MoveBack) {
+                            old.strip_prefix("moved/")?.to_owned()
+                        } else {
+                            format!("moved/{old}")
+                        };
+                        if self.private.insert(name.clone(), bytes).is_some() {
+                            return None;
+                        }
                         Event::Rename(old, name.clone())
                     }
                     Action::Delete => {
@@ -153,21 +185,21 @@ impl Model {
                 let text = std::str::from_utf8(content).map_err(|_| "invalid note text")?;
                 let lines = text.strip_prefix(BASE).ok_or("missing note header")?;
                 if !bodies.insert(content) || (name != path && lines.is_empty()) {
-                    return Err(format!("spurious conflict copy for {path}"));
+                    return Err(format!("spurious conflict copy for {path}").into());
                 }
                 if !text.ends_with('\n') || text.contains('\r') {
-                    return Err(format!("changed line endings in {path}"));
+                    return Err(format!("changed line endings in {path}").into());
                 }
                 let mut unique = BTreeSet::new();
                 for line in lines.lines() {
                     if !unique.insert(line) || !self.lines[slot].contains(line) {
-                        return Err(format!("unexpected line in {path}: {line}"));
+                        return Err(format!("unexpected line in {path}: {line}").into());
                     }
                     seen.insert(line.to_owned());
                 }
             }
             if let Some(missing) = self.lines[slot].difference(&seen).next() {
-                return Err(format!("lost edit in {path}: {missing}"));
+                return Err(format!("lost edit in {path}: {missing}").into());
             }
         }
         if private != self.private {
@@ -175,7 +207,8 @@ impl Model {
                 "private files differ: expected {:?}, got {:?}",
                 self.private.keys(),
                 private.keys()
-            ));
+            )
+            .into());
         }
         Ok(())
     }
@@ -183,6 +216,15 @@ impl Model {
 
 pub fn valid(peers: usize, events: &[Timed]) -> bool {
     events.len() <= 64 && Model::default().plan(peers, events).is_some()
+}
+
+fn verify_moves(expected: &BTreeMap<String, String>, ids: &BTreeMap<String, String>) -> Result<()> {
+    for (path, original) in expected {
+        if ids.get(path) != Some(original) {
+            return Err(format!("moved file lost its history: {path}").into());
+        }
+    }
+    Ok(())
 }
 
 pub fn execute(
@@ -194,56 +236,17 @@ pub fn execute(
 ) -> Result<Files> {
     let mut model = Model::default();
     let steps = model.plan(peers, events).ok_or("invalid timeline")?;
-    for path in SHARED {
-        world.write(0, path, BASE.as_bytes().to_vec())?;
-    }
-    world.push(0)?;
-    world.pull_all()?;
-    let initial = world.verify_store(0)?;
-    world.play(steps, activity, race_edits)?;
-    // A pull can queue conflict copies for a later push. Require a quiet
-    // round under a bounded number of full exchanges after healing.
-    for round in 0..=peers + 2 {
-        let before = world.writes();
-        world.pull_all()?;
-        world.push_all()?;
-        if world.writes() == before {
-            break;
-        }
-        if round == peers + 2 {
-            return Err("sync did not settle after healing".into());
-        }
-    }
+    let initial = world.seed(&SHARED.map(|path| (path, BASE.as_bytes())))?;
+    let moved = world.play(steps, activity, race_edits)?;
+    let ids = world.converge()?;
     let files = world.files(0);
-    let ids = world.verify_store(0)?;
+    verify_moves(&moved, &ids)?;
     for path in SHARED {
         if !files.contains_key(path) || ids.get(path) != initial.get(path) {
-            return Err(format!("shared note identity lost: {path}"));
+            return Err(format!("shared note identity lost: {path}").into());
         }
     }
-    let before = world.writes();
-    let fresh = world.join()?;
-    world.pull(fresh)?;
-    for i in 0..=fresh {
-        let replica = world.files(i);
-        if let Some(path) = files
-            .keys()
-            .chain(replica.keys())
-            .find(|path| files.get(*path) != replica.get(*path))
-        {
-            return Err(format!("peers 0 and {i} diverged at {path} after healing"));
-        }
-        if world.verify_store(i)? != ids {
-            return Err(format!(
-                "peer {i} has different file identities after healing"
-            ));
-        }
-        world.scan(i)?;
-        world.push(i)?;
-        if world.files(i) != files || world.verify_store(i)? != ids || world.writes() != before {
-            return Err(format!("peer {i} rescan not stable"));
-        }
-    }
+    world.expect_stable()?;
     model.verify(&files)?;
     Ok(files)
 }
@@ -251,6 +254,184 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn step(peer: usize, delay: u8, action: Action) -> Timed {
+        Timed {
+            peer,
+            delay,
+            action,
+        }
+    }
+
+    #[test]
+    fn generated_moves_can_reverse_or_reuse_only_vacant_names() {
+        for racing in [false, true] {
+            let mut reversed = false;
+            let mut reused = false;
+            for seed in 1..=256 {
+                let events = generate(3, &mut Random(seed), racing);
+                assert!(valid(3, &events), "seed {seed}, racing {racing}");
+                reversed |= events.iter().any(|e| matches!(e.action, Action::MoveBack));
+                reused |= events.iter().any(|e| matches!(e.action, Action::Reuse(_)));
+            }
+            assert!(reversed && reused);
+        }
+    }
+
+    #[test]
+    fn an_occupied_old_path_cannot_be_reused_or_overwritten_by_a_move() {
+        use Action::*;
+        let accepts = |actions: &[Action]| {
+            let events: Vec<_> = actions.iter().map(|&a| step(0, 1, a)).collect();
+            valid(2, &events)
+        };
+        assert!(!accepts(&[Save(1), MoveBack]));
+        assert!(!accepts(&[Save(1), Reuse(2)]));
+        assert!(!accepts(&[Save(1), Move, Delete, Reuse(2)]));
+        assert!(!accepts(&[Save(1), Move, Reuse(2), Reuse(3)]));
+        assert!(!accepts(&[Save(1), Move, Reuse(2), MoveBack]));
+        assert!(accepts(&[Save(1), Move, Reuse(2), Move, MoveBack]));
+        assert!(accepts(&[Save(1), Move, Move, MoveBack, MoveBack]));
+    }
+
+    // Run the same edits with serialized watchers and with edits allowed
+    // during sync. The model checks every edit, including conflict copies.
+    fn edits(actions: &[(usize, Action)]) -> Result<Files> {
+        let steps: Vec<_> = actions
+            .iter()
+            .map(|&(peer, action)| step(peer, 1, action))
+            .collect();
+        let run = |race| execute(World::pair()?, 2, &steps, &mut Activity::default(), race);
+        run(false)?;
+        run(true)
+    }
+
+    #[test]
+    fn both_devices_keep_their_offline_moves_after_restart() -> Result<()> {
+        use Action::*;
+        let files = edits(&[
+            (0, Save(1)),
+            (1, Save(2)),
+            (0, Push),
+            (1, Push),
+            (0, Disconnect),
+            (1, Disconnect),
+            (0, Move),
+            (1, Move),
+            (0, Restart),
+            (1, Restart),
+            (0, Save(3)),
+            (1, Save(4)),
+            (0, Connect),
+            (1, Connect),
+        ])?;
+        assert_eq!(files["moved/personal-0.md"], b"peer 0 private 3\n");
+        assert_eq!(files["moved/personal-1.md"], b"peer 1 private 4\n");
+        Ok(())
+    }
+
+    #[test]
+    fn edits_on_multiple_notes_survive_reconnection_and_a_second_save() -> Result<()> {
+        use Action::*;
+        edits(&[
+            (0, Disconnect),
+            (0, Append(0, 1)),
+            (0, Append(1, 2)),
+            (1, Append(0, 3)),
+            (1, Append(1, 4)),
+            (1, Push),
+            (0, Connect),
+            (0, Pull),
+            (0, Append(0, 5)),
+            (0, Restart),
+            (0, Push),
+            (0, Append(1, 6)),
+            (0, Append(0, 7)),
+            (1, Pull),
+            (1, Append(1, 8)),
+        ])?;
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_a_rename_source_after_restart_preserves_both_files() -> Result<()> {
+        use Action::*;
+        let files = edits(&[
+            (0, Save(8)),
+            (0, Push),
+            (0, Restart),
+            (0, Move),
+            (0, Save(44)),
+            (0, Push),
+            (0, Reuse(45)),
+        ])?;
+        assert_eq!(files["personal-0.md"], b"new 0 45\n");
+        assert_eq!(files["moved/personal-0.md"], b"peer 0 private 44\n");
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_a_published_name_keeps_history_on_the_moved_file() -> Result<()> {
+        let mut world = World::pair()?;
+        let from = "personal-0.md";
+        let to = "moved/personal-0.md";
+        let original = world.seed(&[(from, b"existing")])?[from].clone();
+        let event = |event| Step {
+            peer: 0,
+            delay: 2,
+            event,
+        };
+        let mut activity = Activity::default();
+        let moved = world.play(
+            vec![
+                event(Event::Rename(from.into(), to.into())),
+                event(Event::Arm(Fault::AfterCommit, 0)),
+                event(Event::Push),
+                event(Event::Reuse(from.into(), b"replacement".to_vec())),
+                event(Event::Push),
+            ],
+            &mut activity,
+            true,
+        )?;
+        assert_eq!(activity.faults.len(), 1);
+        world.converge()?;
+        let ids = world.verify_store(0)?;
+        assert_eq!(ids, world.verify_store(1)?);
+        assert_eq!(ids[to], original);
+        assert_ne!(ids[from], original);
+        assert_eq!(world.files(0)[to], b"existing");
+        assert_eq!(world.files(0)[from], b"replacement");
+        verify_moves(&moved, &ids)?;
+        // Matching contents and agreement between all replicas would
+        // not detect a swap of the original and the new file's history.
+        let swapped = BTreeMap::from([
+            (from.into(), ids[to].clone()),
+            (to.into(), ids[from].clone()),
+        ]);
+        assert!(verify_moves(&moved, &swapped).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_quiet_round_can_still_have_a_deferred_name_to_install() -> Result<()> {
+        let world = World::pair()?;
+        world.seed(&[("note.md", b"old")])?;
+        world.rename(0, "note.md", "temp.md")?;
+        world.push(0)?;
+        world.write(0, "note.md", b"new")?;
+        world.push(0)?;
+        world.delete(0, "temp.md")?;
+        world.push(0)?;
+        let before = world.writes();
+        world.converge()?;
+        assert_eq!(world.writes(), before);
+        assert_eq!(world.verify_store(1)?, world.verify_store(0)?);
+        assert_eq!(
+            world.files(1),
+            Files::from([("note.md".into(), b"new".to_vec())])
+        );
+        Ok(())
+    }
 
     #[test]
     fn rejects_invalid_timing_paths_and_duplicate_intents() {
@@ -281,7 +462,13 @@ mod tests {
             )
             .unwrap();
         let mut files = Files::from([(SHARED[0].into(), BASE.as_bytes().to_vec())]);
-        assert!(model.verify(&files).unwrap_err().contains("lost edit"));
+        assert!(
+            model
+                .verify(&files)
+                .unwrap_err()
+                .to_string()
+                .contains("lost edit")
+        );
         files.insert(
             "team (conflict other).md".into(),
             format!("{BASE}peer 1 edit 9\n").into_bytes(),

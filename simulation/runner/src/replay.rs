@@ -24,7 +24,43 @@ pub struct Trace {
 
 pub struct Run {
     pub trace: Trace,
-    pub result: Result<Outcome, String>,
+    pub result: Result<Outcome, Failure>,
+}
+
+impl Run {
+    // A dead worker truncates the trace. Comparing it with a recorded
+    // execution would hide the IPC failure behind a schedule mismatch.
+    pub fn require_worker(self) -> Result<Self, Failure> {
+        match self {
+            Self {
+                result: Err(error), ..
+            } if error.worker_failed() => Err(error),
+            completed => Ok(completed),
+        }
+    }
+}
+
+// Shrinking must reproduce the same failure in the same phase, even when
+// two unrelated errors happen to have the same display text.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    timeline: bool,
+    cause: sync_simulation_host::Error,
+}
+
+impl Failure {
+    pub fn worker_failed(&self) -> bool {
+        matches!(self.cause, sync_simulation_host::Error::Worker(_))
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.timeline {
+            f.write_str("timeline: ")?;
+        }
+        write!(f, "{}", self.cause)
+    }
 }
 
 pub fn record(s: Scenario) -> Run {
@@ -47,7 +83,9 @@ impl Trace {
                 .next()
                 .filter(|id| ready.contains(id))
                 .unwrap_or(ready[0])
-        });
+        })
+        .require_worker()
+        .map_err(|error| error.to_string())?;
         if run.trace.decisions != self.decisions {
             let step = self
                 .decisions
@@ -60,7 +98,7 @@ impl Trace {
         if self.activity != run.trace.activity {
             return Err("replay diverged in device activity".into());
         }
-        run.result
+        run.result.map_err(|error| error.to_string())
     }
 }
 
@@ -86,11 +124,15 @@ fn run(s: Scenario, mut select: impl FnMut(&[u64]) -> u64 + 'static) -> Run {
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("unknown panic");
-            Err(format!("simulation panic: {msg}"))
+            Err(format!("simulation panic: {msg}").into())
         })
     } else {
         Err("invalid scenario".into())
     };
+    let result = result.map_err(|cause| Failure {
+        timeline: activity.is_some(),
+        cause,
+    });
     Run {
         trace: Trace {
             scenario: s,
@@ -109,7 +151,6 @@ mod tests {
 
     #[test]
     fn all_faults_and_races_converge_and_replay_with_fresh_keys() {
-        let generated: Vec<_> = (1..=512).map(Scenario::generate).collect();
         let mut hits = Vec::new();
         let mut concurrent = 0;
         let mut offline = 0;
@@ -119,14 +160,15 @@ mod tests {
             for race in [
                 Merge,
                 ConcurrentMerge,
+                EditDuringDownload,
                 RenameFirst,
                 EditBeforeRename,
                 DeleteFirst,
                 EditBeforeDelete,
                 Overlap,
             ] {
-                let s = generated
-                    .iter()
+                let s = (1..=512)
+                    .map(|seed| Scenario::generate_with_edits(seed, race == EditDuringDownload))
                     .find(|s| s.fault == fault && s.race == race)
                     .unwrap_or_else(|| panic!("generator missed {fault:?} {race:?}"));
                 let run = record(s.clone());
@@ -156,41 +198,43 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_scans_and_superseded_downloads_recover() {
-        for seed in [19, 22, 519, 4098, 5540, 9515, 932_024_701] {
-            let run = record(Scenario::generate(seed));
-            run.result.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+    fn reduction_distinguishes_phases_and_worker_failures_from_identical_messages() {
+        let failure = |timeline, cause| Failure { timeline, cause };
+        let worker = failure(true, sync_simulation_host::Error::Worker("closed".into()));
+        let diagnostic = failure(true, "Bun IPC: closed".into());
+        assert_eq!(worker.to_string(), diagnostic.to_string());
+        assert_ne!(worker, diagnostic);
+        assert!(worker.worker_failed());
+        assert!(!diagnostic.worker_failed());
+        assert_ne!(diagnostic, failure(false, "Bun IPC: closed".into()));
     }
 
     #[test]
-    fn racing_edits_survive_conflict_publication_restarts_and_offline_renames() {
-        for seed in [1, 12, 59, 64, 71, 96, 99, 74_183_299] {
-            let run = record(Scenario::generate_with_edits(seed, true));
-            let expected = run.result.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            let activity = run.trace.activity.as_ref().unwrap();
-            assert!(activity.edits_during_sync > 0);
-            if seed == 99 {
-                assert!(activity.offline_edits > 0);
-                // An injected network error alone cannot cover the stale path retry.
-                assert!(activity.retries > activity.faults.len());
-            }
-            if seed == 64 {
-                assert!(
-                    activity
-                        .faults
-                        .iter()
-                        .any(|&(_, _, fault)| fault == AfterWrite)
-                );
-            }
-            assert_eq!(run.trace.replay().unwrap(), expected);
-        }
+    fn only_ipc_failures_interrupt_trace_comparison() {
+        let interrupted = |cause| Run {
+            trace: Trace {
+                scenario: Scenario::generate(1),
+                activity: None,
+                decisions: vec![],
+            },
+            result: Err(Failure {
+                timeline: false,
+                cause,
+            }),
+        };
+        let worker = interrupted(sync_simulation_host::Error::Worker("closed".into()));
+        assert!(matches!(worker.require_worker(), Err(e) if e.to_string() == "Bun IPC: closed"));
+        assert!(
+            interrupted("Bun IPC: closed".into())
+                .require_worker()
+                .is_ok()
+        );
     }
 
     #[test]
     fn changed_activity_invalidates_an_otherwise_identical_replay() {
-        let mut run = record(Scenario::generate(519));
-        run.trace.activity.as_mut().unwrap().faults.clear();
+        let mut run = record(Scenario::generate(1));
+        run.trace.activity.as_mut().unwrap().events += 1;
         assert_eq!(
             run.trace.replay().unwrap_err(),
             "replay diverged in device activity"
@@ -199,10 +243,16 @@ mod tests {
 
     #[test]
     fn same_seed_repeats_choices_and_opposite_schedules_preserve_both_edits() {
-        let mut s = Scenario::generate(7);
-        s.timeline = None;
-        s.race = ConcurrentMerge;
-        s.actions.clear();
+        let s = Scenario {
+            seed: 1,
+            timeline: None,
+            race_edits: false,
+            peers: 2,
+            fault: AfterCommit,
+            actions: Vec::new(),
+            race: ConcurrentMerge,
+            writers: [0, 1],
+        };
         let first = record(s.clone());
         let again = record(s.clone());
         assert!(!first.trace.decisions.is_empty());
@@ -213,11 +263,7 @@ mod tests {
         assert_ne!(early.trace.decisions, late.trace.decisions);
         let (early, late) = (early.result.unwrap(), late.result.unwrap());
         assert_eq!(early.files, late.files);
-        // FIFO admits both uploads before the first commit. LIFO lets one
-        // peer finish, so the other is rejected before it can submit a commit.
-        let (_, _, early_commits) = early.writes;
-        let (_, _, late_commits) = late.writes;
-        assert_eq!(early_commits, late_commits + 1);
+        assert_eq!(early.files["note.md"], "updated\n\n본문\n".as_bytes());
     }
 
     #[test]

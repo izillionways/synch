@@ -6,6 +6,4 @@
 
 ## Fixed
 
-- Fixed a sync stall when you added text to the end of a note after an interrupted download, including when a conflict copy or a newer revision already exists.
-- Fixed a sync stall when a file was edited or recreated while a rename or deletion was awaiting confirmation.
-- Fixed a misleading integrity error when you saved a file again during upload without changing its size.
+- Fixed a loss of note history when you deleted a note, moved another note to its path, and edited it before sync finished starting. The moved note now keeps its own history after a reload.
