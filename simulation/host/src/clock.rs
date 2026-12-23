@@ -1,5 +1,16 @@
 //! Single-threaded discrete-event clock. Drive ready work to quiescence before
 //! advancing all active transfers to the next timer, rate change or completion.
+mod disk;
+mod server;
+use server::Server;
+pub use server::{ServerModel, ServerStats};
+mod memory;
+use memory::Memory;
+pub use memory::{MemoryModel, MemoryStats};
+mod queue;
+use crate::trace::{Kind, Phase, Trace};
+use disk::Disk;
+pub use disk::DiskModel;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -13,16 +24,20 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Link {
     pub after_ms: u64,
     pub upload: u64,
     pub download: u64,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Environment {
     pub rtt_ms: f64,
     pub links: Vec<Link>,
@@ -30,6 +45,50 @@ pub struct Environment {
     pub read_ms: f64,
     pub write_ms: f64,
     pub disk_bytes_per_second: u64,
+    #[serde(default)]
+    pub seed: u32,
+    #[serde(default)]
+    pub jitter_ms: f64,
+    #[serde(default)]
+    pub disk_model: Option<DiskModel>,
+    #[serde(default)]
+    pub memory: Option<MemoryModel>,
+    #[serde(default)]
+    pub server: Option<ServerModel>,
+}
+
+impl Environment {
+    pub fn validate(&self) -> crate::Result<()> {
+        if !self.links.first().is_some_and(|l| l.after_ms == 0)
+            || self.links.len() > 256
+            || self
+                .links
+                .windows(2)
+                .any(|pair| pair[0].after_ms >= pair[1].after_ms)
+            || self.links.last().is_some_and(|l| l.offline)
+            || self.links.iter().any(|l| {
+                l.upload == 0
+                    || l.download == 0
+                    || l.rtt_ms.is_some_and(|ms| !ms.is_finite() || ms < 0.)
+            })
+            || self.disk_bytes_per_second == 0
+            || self.memory.is_some_and(|m| !m.valid())
+            || self.server.is_some_and(|s| !s.valid())
+            || self.disk_model.as_ref().is_some_and(|disk| !disk.valid())
+            || [
+                self.rtt_ms,
+                self.read_ms,
+                self.write_ms,
+                self.stat_ms,
+                self.jitter_ms,
+            ]
+            .iter()
+            .any(|x| !x.is_finite() || *x < 0.)
+        {
+            return Err("Invalid simulation environment".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -38,6 +97,15 @@ pub enum Lane {
     Upload,
     Download,
     Disk,
+    Latency,
+}
+
+/// Payload bytes that actually crossed the modeled link, including the
+/// transmitted portion of a cancelled batch. Control JSON is separate.
+#[derive(Clone, Copy, Default)]
+pub struct BodyTraffic {
+    pub uploaded: u64,
+    pub downloaded: u64,
 }
 
 struct Job {
@@ -52,14 +120,44 @@ struct Timeline {
     time: f64,
     epoch: f64,
     next: u64,
+    jitter: u64,
     jobs: BTreeMap<u64, Job>,
+    bodies: BodyTraffic,
     cleanup: Vec<Pin<Box<dyn Future<Output = ()>>>>,
     environment: Environment,
+    disk: Option<Rc<Disk>>,
+    memory: Option<Rc<Memory>>,
+    server: Option<Rc<Server>>,
+    api_ms: f64,
+    trace: Option<Trace>,
     #[cfg(feature = "correctness")]
-    controller: Option<crate::harness::Controller>,
+    controller: Option<crate::control::Controller>,
 }
 
 impl Timeline {
+    fn link_index(&self) -> usize {
+        self.environment
+            .links
+            .partition_point(|step| self.epoch + step.after_ms as f64 <= self.time)
+            - 1
+    }
+
+    // SplitMix64 is only a deterministic source of scheduling noise. The
+    // encryption key and nonces always come from the platform crypto API.
+    fn latency(&mut self) -> f64 {
+        let link = &self.environment.links[self.link_index()];
+        let base = link.rtt_ms.unwrap_or(self.environment.rtt_ms);
+        if self.environment.jitter_ms == 0. {
+            return base;
+        }
+        self.jitter = self.jitter.wrapping_add(0x9e3779b97f4a7c15);
+        let mut n = self.jitter;
+        n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb);
+        let unit = ((n ^ (n >> 31)) >> 11) as f64 / (1u64 << 53) as f64;
+        base + unit * self.environment.jitter_ms
+    }
+
     fn advance(&mut self) -> Vec<Waker> {
         assert!(
             !self.jobs.is_empty(),
@@ -89,28 +187,31 @@ impl Timeline {
             };
             return vec![self.jobs.remove(&id).unwrap().waiter];
         }
-        let index = self
-            .environment
-            .links
-            .partition_point(|step| self.epoch + step.after_ms as f64 <= self.time);
-        let link = &self.environment.links[index - 1];
+        let index = self.link_index();
+        let link = &self.environment.links[index];
         let mut rates = [
             1.,
             link.upload as f64,
             link.download as f64,
             self.environment.disk_bytes_per_second as f64,
+            1.,
         ];
-        let mut counts = [0u32; 4];
+        let mut counts = [0u32; 5];
         for job in self.jobs.values() {
             counts[job.lane as usize] += 1;
         }
-        for i in 1..rates.len() {
+        for i in 1..Lane::Latency as usize {
             rates[i] /= 1000. * f64::from(counts[i].max(1));
+        }
+        if link.offline {
+            for lane in [Lane::Latency, Lane::Upload, Lane::Download] {
+                rates[lane as usize] = 0.;
+            }
         }
         let next_rate = self
             .environment
             .links
-            .get(index)
+            .get(index + 1)
             .map(|s| self.epoch + s.after_ms as f64);
         let completion = self
             .jobs
@@ -140,10 +241,7 @@ impl Timeline {
 }
 
 #[derive(Clone)]
-pub struct Clock(
-    Rc<RefCell<Timeline>>,
-    #[cfg(feature = "correctness")] pub(crate) Rc<crate::harness::Faults>,
-);
+pub struct Clock(Rc<RefCell<Timeline>>, pub(crate) Rc<crate::fault::Faults>);
 
 struct Ready(AtomicBool);
 impl Wake for Ready {
@@ -152,74 +250,103 @@ impl Wake for Ready {
     }
 }
 
-struct Ticket(Clock, u64);
+struct Ticket {
+    clock: Clock,
+    id: u64,
+    body: Option<(Lane, usize)>,
+}
+
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.0.0.borrow_mut().jobs.remove(&self.1);
+        let mut timeline = self.clock.0.borrow_mut();
+        let job = timeline.jobs.remove(&self.id);
+        if let Some((lane, size)) = self.body {
+            // A completed job may already be off the queue when a sibling
+            // interrupts the session before this future is polled again.
+            let remaining = job.map_or(0., |job| job.remaining);
+            let sent = (size as f64 - remaining).round() as u64;
+            match lane {
+                Lane::Upload => timeline.bodies.uploaded += sent,
+                Lane::Download => timeline.bodies.downloaded += sent,
+                _ => unreachable!(),
+            }
+        }
     }
 }
 
 impl Clock {
     pub fn new(environment: &Environment) -> Self {
-        assert!(environment.links.first().is_some_and(|l| l.after_ms == 0));
-        assert!(
-            environment
-                .links
-                .windows(2)
-                .all(|pair| pair[0].after_ms < pair[1].after_ms)
-        );
-        assert!(
-            environment
-                .links
-                .iter()
-                .all(|l| l.upload > 0 && l.download > 0)
-        );
-        assert!(environment.disk_bytes_per_second > 0);
-        assert!(
-            [
-                environment.rtt_ms,
-                environment.read_ms,
-                environment.write_ms,
-                environment.stat_ms
-            ]
-            .into_iter()
-            .all(|x| x.is_finite() && x >= 0.)
-        );
         Self(
             Rc::new(RefCell::new(Timeline {
                 time: 0.,
                 epoch: 0.,
                 next: 0,
+                jitter: u64::from(environment.seed),
                 jobs: BTreeMap::new(),
+                bodies: BodyTraffic::default(),
                 cleanup: Vec::new(),
                 environment: environment.clone(),
+                disk: environment.disk_model.clone().map(Disk::new).map(Rc::new),
+                trace: None,
+                memory: None,
+                server: environment.server.map(Server::new).map(Rc::new),
+                api_ms: 0.,
                 #[cfg(feature = "correctness")]
                 controller: None,
             })),
-            #[cfg(feature = "correctness")]
             Default::default(),
         )
     }
 
-    #[cfg(feature = "correctness")]
     pub(crate) fn peer(&self) -> Self {
         Self(self.0.clone(), Default::default())
     }
 
     #[cfg(feature = "correctness")]
-    pub(crate) fn control(&self, controller: crate::harness::Controller) {
+    pub(crate) fn control(&self, controller: crate::control::Controller) {
         self.0.borrow_mut().controller = Some(controller);
     }
 
-    #[cfg(feature = "correctness")]
-    pub(crate) async fn boundary(&self, point: crate::harness::Fault) -> crate::Result<()> {
-        self.1.hit(point).await
+    pub(crate) async fn boundary(&self, point: crate::Fault) -> crate::Result<()> {
+        self.1.hit(point, self).await
+    }
+
+    pub(crate) fn record<T>(&self, f: impl FnOnce(&mut Trace, f64) -> T) -> Option<T> {
+        let mut t = self.0.borrow_mut();
+        let now = t.time;
+        t.trace.as_mut().map(|trace| f(trace, now))
+    }
+
+    pub(crate) fn set_trace(&self, trace: Option<Trace>) -> Option<Trace> {
+        std::mem::replace(&mut self.0.borrow_mut().trace, trace)
     }
 
     pub fn start(&self) {
         let mut timeline = self.0.borrow_mut();
         assert!(timeline.jobs.is_empty());
+        assert!(timeline.memory.as_ref().is_none_or(|m| m.idle()));
+        timeline.memory = timeline.environment.memory.map(Memory::new).map(Rc::new);
+        timeline.api_ms = 0.;
+        timeline.bodies = BodyTraffic::default();
+        if let Some(server) = &timeline.server {
+            server.reset();
+        }
         timeline.epoch = timeline.time;
+        timeline.jitter = u64::from(timeline.environment.seed);
+        if let Some(disk) = &timeline.disk {
+            disk.reset();
+        }
+        drop(timeline);
+        self.record(|t, now| t.phase(Phase::Measurement, now));
+    }
+
+    pub(crate) fn finish_measurement(&self) {
+        let mut t = self.0.borrow_mut();
+        assert!(
+            t.memory.as_ref().is_none_or(|m| m.idle()),
+            "leaked virtual buffer"
+        );
+        t.memory = None;
     }
 
     pub fn now(&self) -> f64 {
@@ -262,7 +389,10 @@ impl Clock {
                 control.poll();
             }
             if ready.0.swap(false, Ordering::Relaxed) {
-                if let Poll::Ready(value) = task.as_mut().poll(&mut Context::from_waker(&waker)) {
+                let span = self.span(Kind::CpuPoll);
+                let result = task.as_mut().poll(&mut Context::from_waker(&waker));
+                span.complete(0);
+                if let Poll::Ready(value) = result {
                     return value;
                 }
             } else {
@@ -275,22 +405,43 @@ impl Clock {
     }
 
     #[cfg(feature = "correctness")]
-    pub(crate) fn advance_to(&self, deadline: f64) {
+    pub fn advance_to(&self, deadline: f64) {
         let mut timeline = self.0.borrow_mut();
         assert!(timeline.jobs.is_empty());
         timeline.time = timeline.time.max(deadline);
     }
 
     pub(crate) async fn wait_until(&self, deadline: f64) {
+        let span = self.span(Kind::Timer);
         self.wait_for(Lane::Timer, (deadline - self.now()).max(0.), deadline)
             .await;
+        span.complete(0);
     }
 
     pub async fn wait(&self, lane: Lane, amount: f64) {
         self.wait_for(lane, amount, 0.).await;
     }
 
-    async fn wait_for(&self, lane: Lane, amount: f64, _not_before: f64) {
+    pub fn body_traffic(&self) -> BodyTraffic {
+        self.0.borrow().bodies
+    }
+
+    pub(crate) async fn upload_body(&self, size: usize) {
+        self.request(0, 0).await;
+        self.wait_job(Lane::Upload, size as f64, 0., Some(size))
+            .await;
+    }
+
+    pub(crate) async fn download_body(&self, size: usize) {
+        self.wait_job(Lane::Download, size as f64, 0., Some(size))
+            .await;
+    }
+
+    async fn wait_for(&self, lane: Lane, amount: f64, not_before: f64) {
+        self.wait_job(lane, amount, not_before, None).await;
+    }
+
+    async fn wait_job(&self, lane: Lane, amount: f64, _not_before: f64, body: Option<usize>) {
         if amount == 0. {
             return;
         }
@@ -299,7 +450,7 @@ impl Clock {
         poll_fn(|cx| {
             let mut t = self.0.borrow_mut();
             match &ticket {
-                Some(Ticket(_, id)) => {
+                Some(Ticket { id, .. }) => {
                     let Some(job) = t.jobs.get_mut(id) else {
                         return Poll::Ready(());
                     };
@@ -318,7 +469,11 @@ impl Clock {
                             waiter: cx.waker().clone(),
                         },
                     );
-                    ticket = Some(Ticket(self.clone(), id));
+                    ticket = Some(Ticket {
+                        clock: self.clone(),
+                        id,
+                        body: body.map(|size| (lane, size)),
+                    });
                 }
             }
             Poll::Pending
@@ -327,109 +482,66 @@ impl Clock {
     }
 
     pub async fn request(&self, upload: usize, download: usize) {
-        let latency = self.0.borrow().environment.rtt_ms;
-        self.wait(Lane::Timer, latency).await;
+        let retry_after = self.1.retry_after();
+        if retry_after > self.now() {
+            self.wait_for(Lane::Timer, retry_after - self.now(), retry_after)
+                .await;
+        }
+        let reconnect = {
+            let t = self.0.borrow();
+            let index = t.link_index();
+            t.environment.links[index].offline.then(|| {
+                let next = t.environment.links[index + 1..]
+                    .iter()
+                    .find(|link| !link.offline)
+                    .unwrap();
+                t.epoch + next.after_ms as f64
+            })
+        };
+        if let Some(deadline) = reconnect {
+            self.wait_for(Lane::Timer, deadline - self.now(), deadline)
+                .await;
+        }
+        let latency = self.0.borrow_mut().latency();
+        self.wait(Lane::Latency, latency).await;
         self.wait(Lane::Upload, upload as f64).await;
         self.wait(Lane::Download, download as f64).await;
     }
 
     pub async fn stat(&self) {
-        let latency = self.0.borrow().environment.stat_ms;
-        self.wait(Lane::Timer, latency).await;
+        self.io(Kind::Stat, 0).await;
     }
 
     pub async fn disk(&self, bytes: usize, write: bool) {
-        let delay = {
+        self.io(if write { Kind::Write } else { Kind::Read }, bytes)
+            .await;
+    }
+
+    async fn io(&self, kind: Kind, bytes: usize) {
+        let span = self.queue(kind);
+        let (disk, delay, work) = {
             let t = self.0.borrow();
-            if write {
-                t.environment.write_ms
-            } else {
-                t.environment.read_ms
-            }
+            let env = &t.environment;
+            let delay = match kind {
+                Kind::Write => env.write_ms,
+                Kind::Read => env.read_ms,
+                _ => env.stat_ms,
+            };
+            let work = t.disk.as_ref().map_or(bytes as f64, |disk| {
+                disk.work(bytes, kind == Kind::Write, env.disk_bytes_per_second)
+            });
+            (t.disk.clone(), delay, work)
         };
+        let _slot = match disk {
+            Some(disk) => disk.enter(self).await,
+            None => None,
+        };
+        span.start();
         self.wait(Lane::Timer, delay).await;
-        self.wait(Lane::Disk, bytes as f64).await;
+        self.wait(Lane::Disk, work).await;
+        span.complete(bytes);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn clock() -> Clock {
-        Clock::new(&Environment {
-            rtt_ms: 100.,
-            read_ms: 5.,
-            write_ms: 10.,
-            stat_ms: 0.5,
-            disk_bytes_per_second: 1000,
-            links: vec![
-                Link {
-                    after_ms: 0,
-                    upload: 1000,
-                    download: 1000,
-                },
-                Link {
-                    after_ms: 500,
-                    upload: 1000,
-                    download: 500,
-                },
-            ],
-        })
-    }
-
-    #[test]
-    fn timers_overlap_and_competing_transfers_share_only_their_lane() {
-        let c = clock();
-        c.run(async {
-            futures_util::join!(
-                async {
-                    c.request(0, 100).await;
-                    assert_eq!(c.now(), 300.);
-                },
-                async {
-                    c.request(0, 400).await;
-                    assert_eq!(c.now(), 700.);
-                },
-                async {
-                    c.request(300, 0).await;
-                    assert_eq!(c.now(), 400.);
-                },
-                async {
-                    c.disk(100, false).await;
-                    assert_eq!(c.now(), 105.);
-                }
-            );
-        });
-        c.start();
-        c.run(c.request(0, 250));
-        assert_eq!(c.elapsed(), 350.);
-    }
-
-    #[test]
-    fn deferred_release_runs_after_cancellation_and_can_share_bandwidth() {
-        let c = clock();
-        c.run(async {
-            for _ in 0..2 {
-                let inner = c.clone();
-                c.defer(async move {
-                    inner.request(100, 0).await;
-                });
-            }
-            c.disk(100, true).await;
-        });
-        assert_eq!(c.now(), 410.);
-    }
-
-    #[test]
-    fn cancelled_jobs_release_bandwidth_and_idle_time_earns_no_credit() {
-        use futures_util::FutureExt;
-        let c = clock();
-        c.run(async {
-            assert!(c.wait(Lane::Disk, 9000.).now_or_never().is_none());
-            c.wait(Lane::Timer, 1000.).await;
-            c.disk(100, true).await;
-        });
-        assert_eq!(c.now(), 1110.);
-    }
-}
+mod tests;

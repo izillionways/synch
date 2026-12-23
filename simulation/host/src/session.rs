@@ -1,6 +1,8 @@
 //! In-memory platform for the same vault session as the CLI and Wasm.
 //! Directional drains are reserved for fault injection and benchmarks.
 #[cfg(feature = "correctness")]
+mod history;
+#[cfg(feature = "correctness")]
 pub(crate) mod network;
 mod timers;
 use crate::{Device, Error, Result, device::vault_id, store::Store};
@@ -25,15 +27,21 @@ pub enum Request {
     Push,
     Pull,
     Retry,
+    #[cfg(feature = "correctness")]
     StartWatching,
+    #[cfg(feature = "correctness")]
     LocalChange,
+    #[cfg(feature = "correctness")]
     ManualSync,
+    #[cfg(feature = "correctness")]
     SyncOnce,
 }
 
 pub(crate) struct Session {
     pub engine: Rc<SyncRuntime<Socket, Store>>,
     pub selection: Rc<FileSelection>,
+    #[cfg(feature = "correctness")]
+    pub prefer_remote: Cell<bool>,
     pub watching: Cell<bool>,
     links: Lifetimes<Socket, Cancellation>,
     pub(crate) timers: timers::Timers,
@@ -51,6 +59,8 @@ impl Session {
                 file_rules,
                 vault_config_rules: Default::default(),
             })),
+            #[cfg(feature = "correctness")]
+            prefer_remote: Cell::new(false),
             watching: Cell::new(false),
             links: Default::default(),
             timers: Default::default(),
@@ -66,6 +76,20 @@ impl Session {
 }
 
 impl Device {
+    fn link_with_cursor(&self, _auth: Handshake<Store, ()>, cursor: u64) -> Rc<Link> {
+        #[cfg(feature = "correctness")]
+        if let Some(server) = &self.remote.borrow().engine {
+            server.begin_v3();
+        }
+        Rc::new(Link {
+            cursor,
+            policy: self.negotiated(),
+            closed: Default::default(),
+            #[cfg(feature = "correctness")]
+            events: network::Events::new(_auth),
+        })
+    }
+
     pub(crate) fn attach(&self) -> Result<()> {
         // The in-memory binding never performs I/O. Reopen can happen from
         // inside the clock's executor while other devices still hold tickets.
@@ -89,7 +113,7 @@ impl Device {
             .await
     }
 
-    pub(crate) fn transfer(&self, request: Request) -> impl Future<Output = Result<()>> + '_ {
+    pub fn transfer(&self, request: Request) -> impl Future<Output = Result<()>> + '_ {
         Box::pin(async move {
             let engine = &self.session.engine;
             let complete = match request {
@@ -100,6 +124,7 @@ impl Device {
                     self.fire_timer(Timer::SyncRetry).await?;
                     true
                 }
+                #[cfg(feature = "correctness")]
                 Request::StartWatching => {
                     if !self.session.watching.get() || !engine.active() {
                         // Seeding may have left a transfer-only connection open.
@@ -108,14 +133,17 @@ impl Device {
                     }
                     true
                 }
+                #[cfg(feature = "correctness")]
                 Request::LocalChange => {
                     self.fire_timer(Timer::Push).await?;
                     true
                 }
+                #[cfg(feature = "correctness")]
                 Request::ManualSync => {
                     engine.sync_now(self).await?;
                     true
                 }
+                #[cfg(feature = "correctness")]
                 Request::SyncOnce => {
                     let result = engine.sync_once(self, |_| Ok(())).await;
                     self.session.watching.set(false);
@@ -139,7 +167,7 @@ impl Device {
         })
     }
 
-    pub(crate) fn check_failure(&self) -> Result<()> {
+    pub fn check_failure(&self) -> Result<()> {
         match self.session.failure.take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -231,17 +259,12 @@ impl Host for Device {
     async fn open(&self, _auth: Self::Credentials, cursor: u64) -> Result<Socket> {
         // A directional experiment withholds remote notifications until a
         // pull. A normal connection advertises the actual server head.
-        let link = Rc::new(Link {
-            cursor: if self.directional {
-                cursor
-            } else {
-                self.remote.borrow().cursor
-            },
-            policy: self.negotiated(),
-            closed: Default::default(),
-            #[cfg(feature = "correctness")]
-            events: network::Events::new(_auth),
-        });
+        let cursor = if self.directional {
+            cursor
+        } else {
+            self.remote.borrow().cursor
+        };
+        let link = self.link_with_cursor(_auth, cursor);
         #[cfg(feature = "correctness")]
         if self.session.watching.get() {
             self.listen(&link);

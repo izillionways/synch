@@ -13,8 +13,8 @@ pub enum Error {
     StaleListing,
     SnapshotChanged,
     DeferredSnapshot,
-    #[cfg(feature = "correctness")]
-    Injected(crate::harness::Fault),
+    Allocation,
+    Injected(crate::Fault),
     Http(String),
     Rejected(String),
     Worker(String),
@@ -24,13 +24,14 @@ pub enum Error {
 impl Error {
     // A rejected commit must never be mistaken for a retired download.
     #[cfg(feature = "correctness")]
-    pub(crate) fn retired_reference(&self) -> bool {
+    pub fn retired_reference(&self) -> bool {
         matches!(self, Self::Http(code) if code == "invalid_reference")
     }
 
     pub(crate) fn code(&self) -> Option<&str> {
         match self {
             Self::Http(code) | Self::Rejected(code) => Some(code),
+            Self::Injected(crate::Fault::Throttle) => Some("rate_limited"),
             _ => None,
         }
     }
@@ -46,8 +47,8 @@ impl fmt::Display for Error {
             Self::StaleFile => "Stale file",
             Self::StaleListing => "Stale listing",
             Self::SnapshotChanged => "File changed during read",
+            Self::Allocation => "Simulated host buffer allocation failed",
             Self::DeferredSnapshot => "File no longer fits snapshot",
-            #[cfg(feature = "correctness")]
             Self::Injected(fault) => return write!(f, "simulated I/O failure: {fault:?}"),
             Self::Http(code) => return write!(f, "HTTP error: {code}"),
             Self::Rejected(code) => return write!(f, "commit rejected: {code}"),

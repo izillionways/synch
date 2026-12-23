@@ -43,7 +43,7 @@ impl Device {
         let seq = self
             .remote
             .borrow_mut()
-            .insert_seed(entry_id, block.id, encrypted, body);
+            .insert_seed(entry_id, block.id, encrypted, body)?;
         if install {
             let hash = digest(&bytes);
             self.vault.put(path, bytes);
@@ -80,14 +80,5 @@ impl Device {
     pub async fn checkpoint(&self) -> Result<()> {
         let seq = self.remote.borrow().cursor;
         self.store.checkpoint(seq).await
-    }
-
-    /// An independent replica from the same clean checkpoint. Only immutable
-    /// file buffers are shared. All indexes, sessions and budgets are private.
-    pub fn replica(&self, key: &[u8]) -> Result<Self> {
-        let replica = Self::new(&self.config, self.remote.clone(), key, 1 << 36)?;
-        replica.vault.copy_from(&self.vault);
-        replica.store.copy_from(&self.store);
-        Ok(replica)
     }
 }

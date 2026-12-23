@@ -1,125 +1,125 @@
-# Testing sync across devices
+# Shared sync simulation
 
-Use synthetic files. Run the commands from the repository root after installing
-the pinned Bun version and running `pnpm install --frozen-lockfile`.
+The correctness tests and the [sync benchmarks](../benchmarks/sync/README.md)
+both depend on this directory. Keep test assertions, workload selection and
+report formatting in the drivers.
 
-## Reproduce a user report
+| Change | Location |
+| --- | --- |
+| Virtual clock, network, vault, store, faults or remote adapters | [Rust host](host/src/lib.rs) |
+| Datasets, actions and expected outcomes | [Versioned catalog](scenarios/catalog.json), read by [Rust](host/src/scenario.rs) and [TypeScript](scenarios/catalog.ts) |
+| Network, disk, memory and server profiles | [Environment files](environments/) and [loader](config/environment.ts) |
+| Device orchestration and assertions | [World](../tests/simulation/harness/src/lib.rs) |
+| Seed generation, replay and fixed regressions | [Explorer](../tests/simulation/explorer/) and [regressions](../tests/simulation/regressions/) |
+| Timed Rust workloads | [Benchmark worker](../benchmarks/sync/simulation/src/workload.rs) |
+| Command parsing, plans, execution, measurements and reports | [CLI](../benchmarks/sync/src/cli/), [planning](../benchmarks/sync/src/planning/), [runners](../benchmarks/sync/src/runners/), [measurement](../benchmarks/sync/src/measurement/) and [reporting](../benchmarks/sync/src/reporting/) |
 
-Add one case to [scenarios.json](runner/scenarios.json). The Rust runner uses
-the same [SyncRuntime](../crates/sync-runtime/src/application/runtime.rs) as
-native and Wasm. Its [host](host/src/session.rs) supplies an in-memory vault
-and store, a virtual clock and a Bun/SQLite server worker. The
-Wasm tests start independent sessions with in-memory vaults and stores against
-local self-host and Cloudflare servers. Native CLI tests use temporary
-on-disk vaults. The [headless plugin](../tests/integration/obsidian/platform.test.ts)
-also reads the same file for cases without transport interruptions. In
-`edit-after-offline-restart`, all four hosts check that moving a note,
-reopening the vault, editing the moved note and reusing the original
-path preserves the correct history.
+The harness enables the host's `correctness` feature to choose the order
+of ready operations. The benchmark worker uses the host's `api` feature and
+advances virtual time according to the selected profile. The memory remote
+keeps simulated data in process. The API remote runs the Bun engine through
+local pipes and uses temporary SQLite files. Both drivers use fresh vault keys.
 
-```sh
-cargo run --locked --profile simulation -p sync-simulation-runner -- --case reuse-moved-name
-cargo run --locked --profile simulation -p sync-simulation-runner -- --case all
+## Race an edit against reconciliation
 
-pnpm test:integration:cli -t "shared sync"
-pnpm test:integration:wasm -t "shared sync"
-pnpm test:integration:obsidian -t "shared sync"
-pnpm test:integration:interop -t "shared sync / independent-offline-restarts"
+Use [World::during_scan](../tests/simulation/harness/src/scan_race.rs) for a
+local scan without simultaneous transfers. The driver fails if the scan
+finishes before reaching the requested stage. It can stop at the first
+listing page, the next page, during the first file read, after that read,
+or immediately before or after the first local transaction. A cached file
+can skip the read. At `Reading` the host detects a change to the immutable
+file being read, even if size and mtime match. At `ReadComplete` the reader
+has accepted the original bytes and no longer checks for changes.
+
+```rust
+let mut world = World::pair()?;
+let ids = world.seed(&[("note.md", b"base")])?;
+world.write_unnoticed(0, "note.md", b"draft");
+let scanned = world.during_scan(
+    0, ScanStage::BeforeCommit, ScanEdit::Save("note.md", b"final"),
+    Watcher::Concurrent, ScanEnd::Complete,
+)?;
+assert_eq!(scanned.expect_files(&[("note.md", b"draft")])?, ids);
+assert_eq!(world.expect_local(0, &[("note.md", b"final")])?, ids);
 ```
 
-Append ` / reuse-moved-name` to the CLI, Wasm or Obsidian filter to run that case alone.
+The returned snapshot captures local paths, content hashes, identities and
+pending changes before any watcher runs. `expect_local` also checks the current
+disk metadata and contents of included paths. Excluded drafts can remain in
+the index. Neither check synchronizes devices. See the
+[fixed regressions](../tests/simulation/regressions/cases/scan_races.rs) for
+publication and recovery checks.
 
-1. Give the case a unique `name`. Reserve `all` for the runner. Use `legacy: true`
-   to also check a behavior supported by the legacy server.
-2. Set `initial` to the files all devices start with. Each file has a `path`
-   and `content` as UTF-8 text or an array of bytes. By default the editors
-   are `a` and `b`. Use a list of at least two distinct names for any number
-   of devices, such as `"devices": ["laptop", "tablet", "desktop", "phone"]`.
-   A number from 2 to 26 is shorthand for consecutive letters starting at `a`.
-3. List `actions` in order. Each names a declared `device` and an `op`.
-   Use `write` with `path` and `content` to create or update, `rename` with
-   `from` and `to` to move, and `delete` with `path` to remove. `reopen` reloads
-   the same vault and store. `loseCommitReply` syncs that device, interrupts
-   it after the server accepts a change and reopens it offline.
-   Use `renameDuringTransfer`, `deleteDuringTransfer` or `reopenDuringTransfer`
-   with the same fields as the ordinary action and a `transfer` direction.
-   For `upload`, queue a save on that device. For `download`, save on another
-   device and use `publish` there to sync it while the others stay offline.
-   The test holds the first binary upload before dispatch or the first
-   successful ciphertext download before delivery. It fails if there is
-   no such request. A move or removal changes disk during that pause and
-   a scan picks up the change. A restart interrupts the transfer and checks
-   the files before resuming. See `rename-during-download` for an example.
+| Watcher | Delivery |
+| --- | --- |
+| `Concurrent` | Submit behind the running scan |
+| `Delayed` | Deliver after the scan stops |
+| `Duplicate` | Both deliveries for one disk edit |
+| `Missed` | No delivery |
 
-   In `together` mode, `writeDuringCommit` starts a sync on `sender` and
-   saves `path` and `content` on a different `device` immediately before
-   sending the first commit. Queue a change on the sender first. The test
-   fails if the sender never reaches a commit.
-4. Set `sync` to a list containing each device once, for example
-   `["phone", "desktop", "laptop", "tablet"]`. Each editor publishes in
-   that order before the others catch up. The `a-first` and `b-first` shortcuts
-   put the named editor first and keep the remaining devices in declaration
-   order. Use `together` when any order should give the same result. Hosts
-   can interleave transfers differently. In `automatic` mode all devices
-   stay connected. Use one `write`, or a `writeUnnoticed` optionally followed
-   by `manualSync` on that device. The [shared contract](runner/scenario-contract.json)
-   defines device shorthand, action sequences and sync order.
-5. Specify the exact final files in `expected`. Set `from` to an initial path
-   to require that file's identity, even for an unchanged file. Omit `from`
-   for a new identity. Use `[]` for an empty vault. Set `changes` to the
-   expected server cursor increase since seeding, including accepted changes
-   with lost replies. A batch can contain multiple changes.
+`Cancel` drops the scan while keeping the session. `Restart` drops the scan
+and any queued notification, preserves committed transactions, and reopens
+before delayed delivery. Filtered notifications do not count as deliveries.
+Recovery scans are explicit.
 
-Each shared test [checks the original replicas](../tests/README.md#observe-a-replica)
-before joining a fresh device. It then verifies that another sync keeps file
-identities and contents intact and causes no additional uploads or commits.
+The explorer's `--race-edits` mode also generates scan trials. The trace
+stores the planned edits under `scenario.scans` and actual boundary hits,
+pre-watcher pending counts and delivered notifications under `activity.scans`.
+Each trial checks the local index before allowing recovery. A missed save
+after reading can have the same size and mtime as the cached version.
+In that case the trial checks the working copy, then verifies that a later
+rename publishes the saved bytes with the original identity.
 
-## Control a transfer
+## Offline edits across reconnects
 
-For a precise schedule, use [World](host/src/harness/replicas.rs) in Rust
-or [SyncWorld](../tests/harness/world.ts) in Wasm tests. Assertions
-like `expect_files` and `expectFiles` read the current replicas. Call `converge`
-explicitly when a test should let devices catch up.
+The [Explorer](../tests/simulation/explorer/src/scenarios/rounds.rs) runs
+extra rounds in a separate vault for two kinds of generated schedules.
+`RenameFirst` rotates ownership of three folders between offline editors.
+`Overlap` combines private edits with competing saves to one binary file
+on two to five devices. Each round checks the expected files before
+rescanning. The trace includes the edits and reconnect order. Replay also
+accepts older traces without rounds.
 
-- Use `start_watching` before online edits. The runtime registers the watcher,
-  scans offline changes and starts the session. A manual command runs a scan
-  and a transfer. Use directional `push` and `pull` only for setup, explicit
-  catch-up or experiments that require a particular transfer.
-- The [event loop](host/src/harness/events.rs) delivers registered timers and
-  socket events. Use `write`, `rename` or `delete` for a burst of edits, then
-  `advance_by(ms)` to run callbacks due by a deadline or `run_until_idle` to
-  drain them. I/O triggered by a callback runs to completion and can advance
-  the clock past the deadline. `write_online` combines one save and a drain.
-  Waiting never initiates a scan or injects a missing notification.
-- `drop_connection` loses the socket and lets the application schedule a
-  reconnect. `stop_watching` stops a device until `watch` is called again.
-  The server queues a cursor hint for each connected listener on acceptance,
-  even when the writer loses the reply.
-- Rust [interruptions](host/src/harness/faults.rs) target one device and
-  operation. After an I/O error, `retry` drives the failed batch.
-- Wasm [network controls](../tests/harness/controls.ts) can hold an
-  upload, commit or download while a user action runs. Use `during` to
-  release the request even when the action fails.
+Run the binary conflict workload directly for a specific range of seeds
+with the same environment variables used by the former runtime test.
 
 ```sh
-cargo nextest run --locked -p sync-simulation-host -p sync-simulation-runner --cargo-profile simulation
+SYNCH_TEST_SEED=7 SYNCH_TEST_SEEDS=1 cargo nextest run --locked -p sync-simulation-explorer --cargo-profile simulation seeded_conflicts
 ```
 
-## Explore schedules and replay failures
+V2 tests in [sync-runtime](../crates/sync-runtime/src/test_support/sync/roundtrip/)
+still exercise local-only conflict copies, single-entry pages, reversed batch
+replies and interruptions at internal storage boundaries.
+
+## Recover V2 data on V3
+
+Use [`World::seed_legacy`](../tests/simulation/harness/src/legacy.rs) for an
+existing server snapshot. Each new V3 replica downloads the encrypted whole
+files and verifies their original identities. `World::from_legacy` also opens
+a matching device checkpoint. Its [records](host/src/control/legacy.rs) can
+contain stored files, retained deletions and unsent creates, saves, renames
+or deletions. Only that device sees unsent changes.
+
+The worker imports ciphertext and metadata when the vault opens. Every
+session and every subsequent write uses V3. `World::writes` reports the server
+cursor, V3 upload requests and V3 commit replies. Only the cursor includes
+the imported revisions. See the [recovery](../tests/simulation/regressions/cases/legacy.rs)
+and [history](../tests/simulation/regressions/cases/history.rs) scenarios.
+Keep V2 writer, dispatch and lost-reply tests in
+[sync-runtime](../crates/sync-runtime/src/application/blocks/tests/scheduled/upgrade.rs).
+
+## Reproduce a schedule
+
+Run from the repository root. Use a fresh output path for each recording.
 
 ```sh
-cargo run --locked --profile simulation -p sync-simulation-runner -- 1 32
-cargo run --locked --profile simulation -p sync-simulation-runner -- --race-edits 1 32
-cargo run --locked --profile simulation -p sync-simulation-runner -- --race-edits --record 42 /tmp/synch-42.json
-cargo run --locked --profile simulation -p sync-simulation-runner -- --replay /tmp/synch-42.json
+pnpm explore:sync -- --env simulation/environments/mobile.json --memory-mib 96 -- --record 7 /tmp/synch-7.json
+cargo run --locked --profile simulation -p sync-simulation-explorer -- --replay /tmp/synch-7.json
 ```
 
-The two numbers select the first seed and count. `--race-edits` also edits
-files during transfers. The runner saves failing traces in
-`target/simulation-failures` or `SYNCH_SIMULATION_OUTPUT`. If reduction
-succeeds, try the smaller `*-reduced.json` first. Replay checks the recorded
-schedule and can report a mismatch if scheduling has changed.
+The previous `pnpm -C benchmarks/sync explore` command and
+`benchmarks/sync/environments/*.json` profile paths remain supported.
+Benchmark replay files have a separate [replay command](../benchmarks/sync/README.md#inject-a-fault-and-replay-it).
 
-Turn the smallest reproducing sequence into a regression test using device
-actions and observable outcomes. Keep random seeds and scheduler choices in
-diagnostic traces.
+Use `pnpm test:simulation` for correctness and `pnpm -C benchmarks/sync test`
+for the benchmark definition and report tests.

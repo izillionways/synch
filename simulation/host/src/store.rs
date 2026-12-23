@@ -12,6 +12,9 @@ use sync_vault_store::{Lookup, Plan, Record, ScanFields, Status, Tables, Writes}
 
 #[derive(Clone, Default)]
 struct Index {
+    // Only an imported checkpoint may predate V3 content descriptors.
+    #[cfg(feature = "correctness")]
+    legacy: HashMap<String, sync_vault_store::EntryRow>,
     entries: BTreeMap<String, Record>,
     // A rejected stale base must wait for a pull, including after reopening.
     markers: BTreeMap<String, Marker>,
@@ -32,6 +35,31 @@ fn pending(row: &Record) -> Option<(u64, String)> {
 }
 
 impl Index {
+    #[cfg(feature = "correctness")]
+    fn legacy_root(
+        &self,
+        row: &Record,
+        length: usize,
+    ) -> Option<sync_content::ContentRef<sync_content::v3::Id>> {
+        // Only the exact, still untouched checkpoint can lack V3 metadata.
+        // A fresh V3 download of a whole must have the normal descriptor.
+        let blob = row.remote_blob_id.as_ref()?;
+        let saved = self.legacy.get(blob)?;
+        if row.has_v3()
+            || saved.entry_id != row.entry_id
+            || saved.revision != row.remote_revision
+            || saved.path != row.remote_path
+            || saved.hash != row.remote_hash
+            || row.base_blob_id != saved.blob_id
+            || row.local_blob_id != saved.blob_id
+            || saved.local_size != Some(length as f64)
+            || row.local_size != saved.local_size
+        {
+            return None;
+        }
+        Some(sync_content::ContentRef::WholeV2(blob.parse().ok()?))
+    }
+
     fn find(&self, lookup: &Lookup) -> Vec<Record> {
         let single = |id: Option<&String>| {
             id.and_then(|key| self.entries.get(key))
@@ -165,6 +193,13 @@ struct State {
 pub struct Store(Rc<State>);
 
 impl Store {
+    #[cfg(feature = "correctness")]
+    pub(crate) fn cache_legacy(&self, entry: sync_vault_store::EntryRow) {
+        if let Some(blob) = entry.blob_id.clone() {
+            self.0.db.borrow_mut().legacy.insert(blob, entry);
+        }
+    }
+
     pub(crate) fn new(local: String) -> Self {
         Self(Rc::new(State {
             local,
@@ -209,7 +244,7 @@ impl Store {
     // pending delete, unpublished draft or stale watcher snapshot is not
     // enough to identify a new file that now occupies the same name.
     #[cfg(feature = "correctness")]
-    pub(crate) fn published_id(&self, path: &str, bytes: &[u8]) -> Option<String> {
+    pub fn published_id(&self, path: &str, bytes: &[u8]) -> Option<String> {
         let db = self.0.db.borrow();
         let id = db.local.get(path)?;
         let record = db.entries.get(id)?;
@@ -224,14 +259,14 @@ impl Store {
     }
 
     #[cfg(feature = "correctness")]
-    pub(crate) fn tracked(&self, path: &str) -> bool {
+    pub fn tracked(&self, path: &str) -> bool {
         self.0.db.borrow().local.contains_key(path)
     }
 
     // A scan can still follow a missed move when its bytes identify the
     // file. The timeline gives each private save distinct contents.
     #[cfg(feature = "correctness")]
-    pub(crate) fn matching_source(&self, id: &str, bytes: &[u8]) -> Option<String> {
+    pub fn matching_source(&self, id: &str, bytes: &[u8]) -> Option<String> {
         let db = self.0.db.borrow();
         let record = db.entries.get(id)?;
         if record.local_hash.as_ref() != Some(&crate::digest(bytes)) {
@@ -241,9 +276,43 @@ impl Store {
     }
 
     #[cfg(feature = "correctness")]
-    pub(crate) fn local_state(&self, path: &str) -> Option<sync_vault_store::StateRow> {
+    pub fn local_state(&self, path: &str) -> Option<sync_vault_store::StateRow> {
         let db = self.0.db.borrow();
         db.entries.get(db.local.get(path)?).map(|r| r.state())
+    }
+
+    /// Include pending deletions and unindexed rows. Reading through the
+    /// path index alone could hide a broken ownership transfer.
+    #[cfg(feature = "correctness")]
+    pub fn checked_records(&self) -> Result<Vec<Record>> {
+        let db = self.0.db.borrow();
+        let mut paths = 0;
+        let mut drafts = 0;
+        let mut queued = 0;
+        for (id, row) in &db.entries {
+            if let Some(path) = &row.local_path_key {
+                paths += 1;
+                if db.local.get(path) != Some(id) {
+                    return Err(format!("wrong local ownership at {path}").into());
+                }
+            }
+            if let Some(mutation) = &row.pending_mutation_id {
+                drafts += 1;
+                if db.mutations.get(mutation) != Some(id) {
+                    return Err(format!("wrong mutation owner for {id}").into());
+                }
+            }
+            if let Some(key) = pending(row) {
+                queued += 1;
+                if !db.pending.contains(&key) {
+                    return Err(format!("missing pending queue entry for {id}").into());
+                }
+            }
+        }
+        if db.local.len() != paths || db.mutations.len() != drafts || db.pending.len() != queued {
+            return Err("orphaned local index key".into());
+        }
+        Ok(db.entries.values().cloned().collect())
     }
 
     #[cfg(feature = "correctness")]
@@ -260,7 +329,7 @@ impl Store {
     }
 
     #[cfg(feature = "correctness")]
-    pub(crate) fn unconfirmed_upload(&self, path: &str) -> Option<(String, String)> {
+    pub fn unconfirmed_upload(&self, path: &str) -> Option<(String, String)> {
         use sync_vault_store::UploadPhase::{Committing, Sending};
         let db = self.0.db.borrow();
         let id = db.local.get(path)?;
@@ -272,7 +341,7 @@ impl Store {
     // A move can interrupt sending or a commit awaiting its receipt.
     // Only the runtime reopening that exact mutation authorizes one retry.
     #[cfg(feature = "correctness")]
-    pub(crate) fn take_reopened(&self, moved: &mut BTreeMap<String, String>) -> bool {
+    pub fn take_reopened(&self, moved: &mut BTreeMap<String, String>) -> bool {
         use sync_vault_store::UploadPhase::{Committing, Sending};
         let db = self.0.db.borrow();
         let mut reopened = false;
@@ -292,7 +361,7 @@ impl Store {
     // A watcher may request a rescan without replacing the live upload
     // journal. A later drain must first cancel that exact upload.
     #[cfg(feature = "correctness")]
-    pub(crate) fn dispatched_move_from(&self, path: &str) -> bool {
+    pub fn dispatched_move_from(&self, path: &str) -> bool {
         let db = self.0.db.borrow();
         let Some(record) = db.remote.get(path).and_then(|id| db.entries.get(id)) else {
             return false;
@@ -307,8 +376,7 @@ impl Store {
             && (state.sending() || state.committing())
     }
 
-    #[cfg(feature = "correctness")]
-    pub(crate) fn identities(&self) -> BTreeMap<String, String> {
+    pub fn identities(&self) -> BTreeMap<String, String> {
         self.0
             .db
             .borrow()
@@ -319,10 +387,9 @@ impl Store {
             .collect()
     }
 
-    #[cfg(feature = "correctness")]
-    pub(crate) fn verify_heads(
+    pub fn verify_heads<'a>(
         &self,
-        heads: &[serde_json::Value],
+        heads: impl IntoIterator<Item = &'a serde_json::Value>,
         files: &BTreeMap<String, crate::vault::File>,
     ) -> Result<()> {
         let db = self.0.db.borrow();
@@ -358,7 +425,7 @@ impl Store {
                 return Err("Server revision mismatch".into());
             }
             if !deleted {
-                Self::verify_content(row, head, files)?;
+                Self::verify_content(&db, row, head, files)?;
             }
         }
         if live != db.entries.values().filter(|r| !r.remote_deleted).count() {
@@ -369,8 +436,8 @@ impl Store {
 
     // A correct digest alone cannot reveal a stale byte count or an
     // incorrect root that would break the next edit or download.
-    #[cfg(feature = "correctness")]
     fn verify_content(
+        _db: &Index,
         row: &Record,
         head: &serde_json::Value,
         files: &BTreeMap<String, crate::vault::File>,
@@ -380,7 +447,6 @@ impl Store {
             v3::{MAX_INDEX_CIPHER, OVERHEAD},
         };
 
-        let info = row.remote_v3.as_ref().ok_or("Missing V3 metadata")?;
         let file = row
             .local_path
             .as_ref()
@@ -390,25 +456,37 @@ impl Store {
         let size = head["rootCipherBytes"]
             .as_u64()
             .ok_or("Missing root size")?;
-        let valid_size = match info.content_ref {
-            Some(ContentRef::Block(_)) => size == (length + OVERHEAD) as u64,
-            Some(ContentRef::Manifest(_)) => {
+        let root = match row.remote_v3.as_ref() {
+            Some(info)
+                if info.uses_key(sync_runtime::VAULT_KEY_VERSION)
+                    && info.length == Some(length as u64) =>
+            {
+                info.content_ref
+            }
+            #[cfg(feature = "correctness")]
+            None => _db.legacy_root(row, length),
+            _ => None,
+        }
+        .ok_or("Missing or invalid installed content descriptor")?;
+        let valid_size = match root {
+            ContentRef::WholeV2(_) => {
+                size == sync_content::crypto::encrypted_blob_size(length) as u64
+            }
+            ContentRef::Block(_) => size == (length + OVERHEAD) as u64,
+            ContentRef::Manifest(_) => {
                 (OVERHEAD as u64 + 1..=MAX_INDEX_CIPHER as u64).contains(&size)
             }
-            _ => false,
         };
         if !row.local_known
             || row.local_deleted
             || row.base_path != row.remote_path
             || row.local_v3 != row.remote_v3
             || row.base_v3 != row.remote_v3
-            || !info.uses_key(sync_runtime::VAULT_KEY_VERSION)
             || !valid_size
-            || head["contentRef"] != serde_json::json!(info.content_ref)
-            || info.length != Some(length as u64)
+            || head["contentRef"] != serde_json::json!(root)
             || row.local_size.is_some_and(|size| size != length as f64)
         {
-            return Err(format!("Installed V3 content mismatch for {}", row.entry_id).into());
+            return Err(format!("Installed content mismatch for {}", row.entry_id).into());
         }
         Ok(())
     }
@@ -486,7 +564,20 @@ impl Tables for Store {
         let reads = plan.reads();
         let rows = self.read(&reads.entries).await?;
         self.metrics().borrow_mut().store_transactions += 1;
-        let Some(writes) = plan.decide(rows, vec![None; reads.blobs.len()])? else {
+        // A first offline scan can still reference the cached whole file
+        // before the V3 session has authenticated and converted its base.
+        #[cfg(feature = "correctness")]
+        let hashes = {
+            let db = self.0.db.borrow();
+            reads
+                .blobs
+                .iter()
+                .map(|id| db.legacy.get(id).and_then(|r| r.hash.clone()))
+                .collect()
+        };
+        #[cfg(not(feature = "correctness"))]
+        let hashes = vec![None; reads.blobs.len()];
+        let Some(writes) = plan.decide(rows, hashes)? else {
             return Ok(false);
         };
         let count = writes.put.len() + writes.remove.len();
@@ -632,6 +723,30 @@ impl coordinator::Store for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "correctness")]
+    #[test]
+    fn a_mutation_index_cannot_substitute_for_the_upload_queue() {
+        let store = Store::default();
+        let row = Record {
+            entry_id: "a".into(),
+            pending_mutation_id: Some("edit".into()),
+            pending_status: Some(Status::Pending),
+            pending_created_at: Some(1.),
+            ..Default::default()
+        };
+        let key = pending(&row).unwrap();
+        {
+            let mut db = store.0.db.borrow_mut();
+            db.mutations.insert("edit".into(), "a".into());
+            db.entries.insert("a".into(), row);
+        }
+        assert!(store.checked_records().is_err());
+        store.0.db.borrow_mut().pending.insert(key);
+        assert!(store.checked_records().is_ok());
+        store.0.db.borrow_mut().pending.insert((0, "orphan".into()));
+        assert!(store.checked_records().is_err());
+    }
 
     #[test]
     fn deferred_storage_is_available_before_the_first_marker_and_after_the_last() -> Result<()> {

@@ -6,7 +6,8 @@ use super::*;
 use crate::mutation::Edit;
 use crate::{Operation, coordinator::Coordinator, realtime::SyncProtocol};
 pub use gate::EventGate;
-use sync_vault_store::{EntryRow, Op, PendingRow, read};
+use sync_content::v3::Id;
+use sync_vault_store::{EntryRow, Op, PendingRow, StateRow, read};
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
@@ -61,6 +62,7 @@ enum Recording {
     Ignore,
     Rescan,
     Pending,
+    UploadSave { upload: Id, changed: bool },
     Local(Op),
     Queue(Op),
     QueueAndRescan(Op),
@@ -181,6 +183,11 @@ pub(super) async fn record<E: Events>(
         _ => path,
     };
     let before = coordinator.observed_at(from);
+    if from != path
+        && let Event::Write { hash, .. } = &event
+    {
+        rename::displace_observation(io, coordinator, from, path, hash, check).await?;
+    }
     let protected = io.protect_legacy();
     let recording = plan(io, path, &event, protected, coordinator).await;
     // An unresolved upload deliberately reports an error after recording
@@ -193,14 +200,17 @@ pub(super) async fn record<E: Events>(
     });
     if before != after {
         check()?;
-        journal::save(
-            io,
-            coordinator,
-            before,
-            after,
-            matches!(event, Event::Delete { .. }),
-        )
-        .await?;
+        // A create also ends an observed move if the removal was missed.
+        // Preserve that fact across restart, even with identical contents.
+        let removed = matches!(
+            event,
+            Event::Delete { .. }
+                | Event::Write {
+                    source: Source::Create,
+                    ..
+                }
+        );
+        journal::save(io, coordinator, before, after, removed).await?;
     }
     let mut recording = recording?;
     // Losing the socket cannot discard a delete event. Re-plan once under
@@ -218,6 +228,10 @@ pub(super) async fn record<E: Events>(
             } else {
                 coordinator.request_rescan();
             }
+            return Ok(true);
+        }
+        Recording::UploadSave { upload, changed } => {
+            coordinator.observe_upload_save(upload, changed);
             return Ok(true);
         }
         Recording::Pending => return Ok(true),
@@ -241,7 +255,46 @@ enum Base {
 enum Intent<'a> {
     Delete(&'a str),
     Save,
+    Modify(&'a str, &'a str),
     Return,
+}
+
+// Keep the dispatched snapshot intact. Cancellation rescans the file,
+// and acknowledgement queues newer bytes against the accepted base.
+async fn save_during_upload<E: Events>(
+    io: &E,
+    state: &StateRow,
+    path: &str,
+    hash: &str,
+) -> Result<Option<Recording>, E::Error> {
+    let (Some(local), Some(pending)) = (&state.local, &state.dirty) else {
+        return Ok(None);
+    };
+    if !state.sending() && !state.committing()
+        || pending.blocked.is_some()
+        || pending.displacing()
+        || !pending.matches_v3_edit(local, &state.base)
+        || !state.keys_available(crate::VAULT_KEY_VERSION)
+    {
+        return Ok(None);
+    }
+    let Some(original) = local.live_hash(path) else {
+        return Ok(None);
+    };
+    if !io
+        .upload_vault()
+        .await?
+        .is_some_and(|vault| state.matches_upload(vault))
+    {
+        return Ok(None);
+    }
+    if state.committing() {
+        return Ok(Some(Recording::Pending));
+    }
+    Ok(Some(Recording::UploadSave {
+        upload: state.upload_id().map_err(E::invalid)?,
+        changed: original != hash,
+    }))
 }
 
 async fn edit_base<E: Events>(
@@ -255,6 +308,11 @@ async fn edit_base<E: Events>(
         && s.has_v3()
         && !s.editable_v3(crate::VAULT_KEY_VERSION)
     {
+        if let Intent::Modify(path, hash) = intent
+            && let Some(recording) = save_during_upload(io, s, path, hash).await?
+        {
+            return Ok(Base::Pending(recording));
+        }
         // A save at the intermediate name can still be unclaimed. Only
         // defer the move back for an outstanding dispatch. An editable
         // owner must record the observed bytes even if its stat matches.
@@ -278,7 +336,7 @@ async fn edit_base<E: Events>(
         // cannot authorize a follow-up deletion after an accepted upsert.
         let delete_path = match intent {
             Intent::Delete(path) => Some(path),
-            Intent::Save | Intent::Return => None,
+            Intent::Save | Intent::Modify(..) | Intent::Return => None,
         };
         let deleted = delete_path.is_some();
         if p.op == Operation::Upsert
@@ -419,6 +477,10 @@ async fn plan<E: Events>(
             // Saving at the old name can follow an ignored reverse rename.
             // A new draft here would block resolution of the first receipt.
             if owners.visible.is_none() && owners.remote.is_some_and(|r| r.v3.is_some()) {
+                if matches!(source, Source::Create) {
+                    // A later save belongs to the newly created file.
+                    coordinator.forget_destination(path);
+                }
                 return Ok(Recording::Rescan);
             }
             owners.visible
@@ -435,6 +497,8 @@ async fn plan<E: Events>(
             {
                 coordinator.undo_move(&id, from, path, hash);
                 Intent::Return
+            } else if matches!(source, Source::Edit | Source::PossibleMove) {
+                Intent::Modify(path, hash)
             } else {
                 Intent::Save
             };

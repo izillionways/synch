@@ -1,6 +1,6 @@
-//! In-process peer for the V3 operations exercised by the scenarios. It sees
+//! Dispatch V3 operations to the Rust remote or Bun API engine. Both see
 //! public revisions and encrypted objects only. Unexpected routes fail closed.
-use crate::{Device, Error, Result, clock::Lane, digest};
+use crate::{Device, Error, Result, clock::Lane, digest, trace::Kind};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -16,12 +16,21 @@ use sync_runtime::{
     transport::v3::{self as http, Reply},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteKind {
+    #[default]
+    Memory,
+    #[cfg(feature = "api")]
+    Api,
+}
+
 #[derive(Default)]
 pub struct Remote {
     pub cursor: u64,
-    #[cfg(feature = "correctness")]
+    #[cfg(feature = "api")]
     pub(crate) engine: Option<crate::server::Server>,
-    #[cfg(feature = "correctness")]
+    #[cfg(feature = "api")]
     pub stale_rejections: usize,
     #[cfg(feature = "correctness")]
     pub(crate) subscribers: crate::session::network::Subscribers,
@@ -49,12 +58,15 @@ fn json_size(value: &impl serde::Serialize) -> usize {
 }
 
 impl Remote {
-    #[cfg(feature = "correctness")]
-    pub(crate) fn simulation(clock: crate::clock::Clock) -> Result<Self> {
-        Ok(Self {
-            engine: Some(crate::server::Server::open(clock)?),
-            ..Self::default()
-        })
+    pub(crate) fn open(kind: RemoteKind, _clock: &crate::clock::Clock) -> Result<Self> {
+        match kind {
+            RemoteKind::Memory => Ok(Self::default()),
+            #[cfg(feature = "api")]
+            RemoteKind::Api => Ok(Self {
+                engine: Some(crate::server::Server::open(_clock.clone())?),
+                ..Self::default()
+            }),
+        }
     }
 
     #[cfg(feature = "correctness")]
@@ -62,7 +74,17 @@ impl Remote {
         self.engine.as_ref().ok_or("missing server")?.heads()
     }
 
-    pub fn insert_seed(&mut self, entry: Id, root: Id, encrypted: String, bytes: Vec<u8>) -> u64 {
+    pub(crate) fn insert_seed(
+        &mut self,
+        entry: Id,
+        root: Id,
+        encrypted: String,
+        bytes: Vec<u8>,
+    ) -> Result<u64> {
+        #[cfg(feature = "api")]
+        if self.engine.is_some() {
+            return Err("API fixtures must use the upload pipeline".into());
+        }
         self.cursor += 1;
         let seq = self.cursor;
         let reference = sync_content::ContentRef::Block(root);
@@ -72,7 +94,7 @@ impl Remote {
         }));
         self.objects.insert(root.to_string(), bytes);
         self.by_entry.insert(entry.to_string(), seq);
-        seq
+        Ok(seq)
     }
 
     fn page(&self, req: &pull::Request) -> Result<Value> {
@@ -140,7 +162,14 @@ impl Remote {
                 .as_str()
                 .ok_or("Missing content reference")?;
             if let Some(transfer) = mutation["transferId"].as_str() {
-                let status = self.transfers.remove(transfer).ok_or("Missing transfer")?;
+                // A client recovering a lost PUT must obtain a definitive
+                // rejection before it can safely allocate a new mutation.
+                let Some(status) = self.transfers.remove(transfer) else {
+                    return Ok(
+                        json!({"status":"rejected","code":"invalid_upload","entryId":id,
+                        "mutationId":mutation["mutationId"],"message":"upload does not match this mutation"}),
+                    );
+                };
                 if status["phase"] != "sealed" || status["root"]["blobId"] != root {
                     return Err("Invalid transfer reference".into());
                 }
@@ -371,9 +400,22 @@ fn sealed(transfer: &str, root: &str, size: usize) -> Value {
 }
 
 impl Device {
+    /// Check the local checkpoint against the authoritative revisions and
+    /// encrypted roots. Snapshot reads stay outside the measured transfer.
+    pub fn verify_synced(&self, hashes: &BTreeMap<String, String>) -> Result<()> {
+        let remote = self.remote.borrow();
+        self.store.verify(hashes, remote.cursor)?;
+        let files = self.vault.files.borrow();
+        #[cfg(feature = "api")]
+        if let Some(server) = &remote.engine {
+            return self.store.verify_heads(&server.heads()?, &files);
+        }
+        self.store.verify_heads(remote.heads.values(), &files)
+    }
+
     fn page_reply(&self, request: &pull::Request) -> Result<Value> {
         let remote = self.remote.borrow();
-        #[cfg(feature = "correctness")]
+        #[cfg(feature = "api")]
         if let Some(server) = &remote.engine {
             return server.call(self.peer, json!({"op":"list","data":request}));
         }
@@ -382,7 +424,7 @@ impl Device {
 
     fn commit_reply(&self, messages: &Value) -> Result<Value> {
         let mut remote = self.remote.borrow_mut();
-        #[cfg(feature = "correctness")]
+        #[cfg(feature = "api")]
         if let Some(server) = &remote.engine {
             let reply = server.call(
                 self.peer,
@@ -394,6 +436,7 @@ impl Device {
             remote.cursor = remote.cursor.max(acknowledged);
             // Follow the server's broadcast decision independently of the
             // sender's receipt, even if the reply is lost in transit.
+            #[cfg(feature = "correctness")]
             if let Some(cursor) = broadcast_cursor(&reply)? {
                 remote.subscribers.publish(self.peer, cursor);
             }
@@ -415,7 +458,7 @@ impl Device {
         body: Option<&Vec<u8>>,
     ) -> Result<(u16, Reply<Vec<u8>>)> {
         let mut remote = self.remote.borrow_mut();
-        #[cfg(feature = "correctness")]
+        #[cfg(feature = "api")]
         if let Some(server) = &remote.engine {
             let reply = server.http(self.peer, request, body);
             remote.stale_rejections += match &reply {
@@ -437,41 +480,50 @@ impl Device {
     }
 
     pub async fn list_page(&self, request: &pull::Request) -> Result<Page> {
+        let span = self.clock.span(Kind::Page);
         self.stats().borrow_mut().page_requests += 1;
-        #[cfg(feature = "correctness")]
-        self.clock
-            .boundary(crate::harness::Fault::NetworkError)
-            .await?;
-        let page = self.page_reply(request)?;
-        self.clock
-            .request(json_size(request), json_size(&page))
-            .await;
+        self.clock.boundary(crate::Fault::NetworkError).await?;
+        let page = if self.clock.modeled_server() {
+            self.clock.request(json_size(request), 0).await;
+            self.clock.process(false).await;
+            let page = self.page_reply(request)?;
+            self.clock
+                .wait(Lane::Download, json_size(&page) as f64)
+                .await;
+            page
+        } else {
+            // Preserve the explorer's original snapshot point and ordering.
+            let page = self.page_reply(request)?;
+            self.clock
+                .request(json_size(request), json_size(&page))
+                .await;
+            page
+        };
+        span.complete(0);
         serde_json::from_value(page).map_err(|e| e.to_string().into())
     }
 
     pub async fn commit_items(&self, items: &[V3Mutation<'_>]) -> Result<BatchReply> {
         #[cfg(feature = "correctness")]
-        self.clock.1.pause(crate::harness::Boundary::Commit).await;
+        self.clock.1.pause(crate::control::Boundary::Commit).await;
+        let span = self.clock.span(Kind::Commit);
+        self.stats().borrow_mut().commit_attempts += 1;
         let messages = serde_json::to_value(items).map_err(|e| e.to_string())?;
         self.clock.request(json_size(&messages), 0).await;
-        #[cfg(feature = "correctness")]
-        self.clock
-            .boundary(crate::harness::Fault::NetworkError)
-            .await?;
+        self.clock.boundary(crate::Fault::NetworkError).await?;
         let note = messages
             .as_array()
             .unwrap()
             .iter()
             .any(|item| self.store.note(item["entryId"].as_str().unwrap()));
+        self.clock.process(true).await;
         let result = self.commit_reply(&messages)?;
-        #[cfg(feature = "correctness")]
-        self.clock
-            .boundary(crate::harness::Fault::AfterCommit)
-            .await?;
+        self.clock.boundary(crate::Fault::AfterCommit).await?;
         self.clock
             .wait(Lane::Download, json_size(&result) as f64)
             .await;
         let mut stats = self.stats().borrow_mut();
+        span.complete(0);
         stats.commits.push(items.len());
         if note {
             stats
@@ -498,42 +550,64 @@ impl http::Host for Device {
         check()?;
         // Count requests at dispatch, including work cancelled by a restart.
         // Only complete ciphertext bodies contribute to the byte counters.
-        {
+        let kind = {
             let mut stats = self.stats().borrow_mut();
             stats.http_requests += 1;
             if body.is_some() {
                 stats.upload_requests += 1;
+                Kind::Upload
             } else if request.path().ends_with("/roots/batch")
                 || request.method() == "GET" && request.path().contains("/objects/")
             {
                 stats.download_requests += 1;
+                Kind::Download
+            } else {
+                Kind::Control
             }
-        }
+        };
+        let span = self.clock.span(kind);
+        let _request_buffer = self.clock.buffer(body.map_or(0, Vec::len))?;
         #[cfg(feature = "correctness")]
         if body.is_some() {
-            self.clock.1.pause(crate::harness::Boundary::Upload).await;
+            self.clock.1.pause(crate::control::Boundary::Upload).await;
         }
         let upload = body.map_or_else(|| request.json_body().map_or(0, str::len), Vec::len);
-        self.clock.request(upload, 0).await;
-        #[cfg(feature = "correctness")]
-        self.clock
-            .boundary(crate::harness::Fault::NetworkError)
-            .await?;
+        if body.is_some() && self.clock.1.claim_upload() {
+            let partial = upload.div_ceil(2);
+            self.clock.upload_body(partial).await;
+            self.clock.1.stop_upload(&self.clock).await;
+        }
+        if body.is_some() {
+            self.clock.upload_body(upload).await;
+        } else {
+            self.clock.request(upload, 0).await;
+        }
+        self.clock.boundary(crate::Fault::NetworkError).await?;
+        self.clock.process(kind != Kind::Control).await;
         let (status, reply) = self.transfer_reply(request, body)?;
         #[cfg(feature = "correctness")]
         if matches!(reply, Reply::Ciphertext(_)) {
-            self.clock.1.pause(crate::harness::Boundary::Download).await;
+            self.clock.1.pause(crate::control::Boundary::Download).await;
         }
-        #[cfg(all(test, feature = "correctness"))]
+        #[cfg(feature = "correctness")]
         if body.is_some() {
-            self.clock.1.pause(crate::harness::Boundary::Uploaded).await;
+            self.clock.1.pause(crate::control::Boundary::Uploaded).await;
         }
         let size = match &reply {
             Reply::Empty => 0,
             Reply::Ciphertext(bytes) => bytes.len(),
             Reply::Json(value) => json_size(value),
         };
-        self.clock.wait(Lane::Download, size as f64).await;
+        let _response_buffer = if matches!(reply, Reply::Ciphertext(_)) {
+            self.clock.buffer(size)?
+        } else {
+            None
+        };
+        if matches!(reply, Reply::Ciphertext(_)) {
+            self.clock.download_body(size).await;
+        } else {
+            self.clock.wait(Lane::Download, size as f64).await;
+        }
         let mut stats = self.stats().borrow_mut();
         if let Some(data) = body {
             stats.uploaded_bytes += data.len();
@@ -555,11 +629,21 @@ impl http::Host for Device {
                     1
                 });
         }
+        span.complete(body.map_or_else(
+            || {
+                if matches!(reply, Reply::Ciphertext(_)) {
+                    size
+                } else {
+                    0
+                }
+            },
+            Vec::len,
+        ));
         Ok((status, reply))
     }
 }
 
-#[cfg(feature = "correctness")]
+#[cfg(feature = "api")]
 fn stale(reply: &Value) -> usize {
     reply["results"]
         .as_array()
@@ -583,4 +667,18 @@ fn acknowledgements_and_broadcasts_have_independent_cursors() -> Result<()> {
     assert!(broadcast_cursor(&json!({"cursor": 3})).is_err());
     assert!(broadcast_cursor(&json!({"cursor": 3, "broadcastCursor": false})).is_err());
     Ok(())
+}
+
+#[test]
+fn remote_selection_is_explicit_and_feature_checked() {
+    use serde_json::from_str;
+    assert_eq!(
+        from_str::<RemoteKind>(r#""memory""#).unwrap(),
+        RemoteKind::Memory
+    );
+    assert_eq!(
+        from_str::<RemoteKind>(r#""api""#).is_ok(),
+        cfg!(feature = "api")
+    );
+    assert!(from_str::<RemoteKind>(r#""cloudflare""#).is_err());
 }

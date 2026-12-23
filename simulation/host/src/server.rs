@@ -24,16 +24,26 @@ thread_local! {
 
 impl Worker {
     fn start() -> Result<Self> {
-        let mut command = Command::new("pnpm");
+        // pnpm scripts already provide the workspace PATH. Avoid booting a
+        // second package manager for each isolated nextest process.
+        let mut command = if std::env::var("npm_config_user_agent")
+            .is_ok_and(|agent| agent.starts_with("pnpm/"))
+        {
+            Command::new("bun")
+        } else {
+            let mut pnpm = Command::new("pnpm");
+            pnpm.args(["exec", "bun"]);
+            pnpm
+        };
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/api"))
-            .args(["exec", "bun", "--no-env-file", "test/simulation/server.ts"])
+            .args(["--no-env-file", "test/simulation/server.ts"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|e| Error::Worker(format!("start Bun API via pnpm: {e}")))?;
+            .map_err(|e| Error::Worker(format!("start Bun API: {e}")))?;
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut input = child.stdin.take().unwrap();
         let (requests, queue) = mpsc::channel();
@@ -98,6 +108,8 @@ impl Drop for Worker {
 
 pub(crate) struct Server {
     worker: RefCell<Option<Worker>>,
+    #[cfg(feature = "correctness")]
+    serving: std::cell::Cell<bool>,
     clock: Clock,
 }
 
@@ -115,34 +127,49 @@ impl Server {
             .with(|slot| slot.take())
             .map_or_else(Worker::start, Ok)?;
         if worker.call(json!({"op":"reset"}))? != true {
-            return Err("failed to initialize isolated vault".into());
+            return Err(Error::Worker("failed to initialize isolated vault".into()));
         }
         Ok(Self {
             worker: RefCell::new(Some(worker)),
+            #[cfg(feature = "correctness")]
+            serving: Default::default(),
             clock,
         })
     }
 
+    #[cfg(feature = "correctness")]
+    pub fn begin_v3(&self) {
+        self.serving.set(true);
+    }
+
+    #[cfg(feature = "correctness")]
+    pub fn load_snapshot(&self, files: Vec<Value>) -> Result<()> {
+        if self.serving.replace(true) {
+            return Err("Cannot replace an active vault".into());
+        }
+        let worker = self.worker.borrow();
+        let worker = worker.as_ref().ok_or("server unavailable")?;
+        if worker.call(json!({"op":"reset","snapshot":files}))? != true {
+            return Err("Failed to open the legacy snapshot".into());
+        }
+        Ok(())
+    }
+
     pub fn call(&self, peer: u64, mut request: Value) -> Result<Value> {
+        #[cfg(feature = "correctness")]
+        self.begin_v3();
         request["now"] = json!(self.clock.now() as u64 + 1);
         request["peer"] = json!(format!("peer-{peer}"));
         let mut worker = self.worker.borrow_mut();
+        let span = self.clock.span(crate::trace::Kind::ApiIpc);
+        let start = Instant::now();
         let result = worker.as_mut().ok_or("server unavailable")?.call(request);
+        self.clock.record_ipc(start.elapsed());
+        span.complete(0);
         if result.is_err() {
             worker.take();
         }
         result
-    }
-
-    pub fn versions(
-        &self,
-        peer: u64,
-        request: &Value,
-    ) -> Result<Option<sync_runtime::history::Page>> {
-        let reply = self.call(peer, json!({"op":"versions","data":request}))?;
-        serde_json::from_value(reply)
-            .map(Some)
-            .map_err(|e| e.to_string().into())
     }
 
     pub fn heads(&self) -> Result<Vec<Value>> {
@@ -210,7 +237,10 @@ impl Server {
         let reply = if status == 204 {
             Reply::Empty
         } else if let Some(bytes) = result["body"].as_str() {
-            Reply::Ciphertext(STANDARD.decode(bytes).map_err(|e| e.to_string())?)
+            // Base64 decoding can leave space for padding. A whole-file
+            // grant covers exactly the ciphertext length, including capacity.
+            let data = STANDARD.decode(bytes).map_err(|e| e.to_string())?;
+            Reply::Ciphertext(data.into_boxed_slice().into_vec())
         } else {
             Reply::Json(result["json"].take())
         };

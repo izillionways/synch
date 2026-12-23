@@ -5,7 +5,8 @@ edition = "2024"
 publish = false
 
 [features]
-correctness = ["dep:base64", "dep:rustix"]
+correctness = ["api"]
+api = ["dep:base64", "dep:rustix"]
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"], optional = true }

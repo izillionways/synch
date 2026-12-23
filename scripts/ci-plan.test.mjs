@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, test } from "bun:test";
@@ -8,6 +8,14 @@ import { afterAll, describe, test } from "bun:test";
 test("CI Success checks every job, including newly added ones", () => {
   const { success, ...jobs } = Bun.YAML.parse(readFileSync(".github/workflows/ci.yml", "utf8")).jobs;
   assert.deepEqual(new Set(success.needs), new Set(Object.keys(jobs)));
+});
+
+test("a failed shared scenario or regression does not suppress generated simulations", () => {
+  const { jobs } = Bun.YAML.parse(readFileSync(".github/workflows/sync-simulation.yml", "utf8"));
+  const steps = jobs.simulate.steps;
+  assert(steps.some(step => step.id === "dependencies"));
+  assert.equal(steps.find(step => step.id === "simulation").if,
+    "!cancelled() && steps.dependencies.outcome == 'success'");
 });
 
 describe("Turbo routes actual Git changes across Rust, Wasm and TypeScript", () => {
@@ -19,10 +27,10 @@ describe("Turbo routes actual Git changes across Rust, Wasm and TypeScript", () 
 
   // Use the real workspace graph in a private repository. No install, network,
   // user index or existing branch history is needed to simulate a push.
-  const files = execFileSync("git", ["ls-files", "-z", "--",
+  const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
     "package.json", "*/package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "*/Cargo.toml", "*.rs",
-  ], { encoding: "utf8" }).split("\0").filter(Boolean);
+  ], { encoding: "utf8" }).split("\0").filter(file => file && existsSync(file));
   for (const file of [...files, "turbo.json"]) {
     mkdirSync(join(cwd, dirname(file)), { recursive: true });
     copyFileSync(file, join(cwd, file));
@@ -77,13 +85,13 @@ describe("Turbo routes actual Git changes across Rust, Wasm and TypeScript", () 
     ["tests/harness/controls.ts", [...shared, "lint"]],
     ["tests/integration/shared/new.ts", [...shared, "lint"]],
     ["tests/harness/new/helper.ts", [...shared, "lint"]],
-    ["tests/integration/wasm/sync.test.ts", ["wasm", "lint"], ["integration:wasm"]],
+    ["tests/integration/clients/wasm/sync.test.ts", ["wasm", "lint"], ["integration:wasm"]],
     ["tests/e2e/cli/native-cli.test.ts", ["wasm", "lint"], ["e2e:cli"]],
     ["tests/e2e/obsidian/desktop.e2e.ts", ["lint"], []],
-    ["tests/integration/cli/shared.test.ts", ["adaptive", "lint"], ["integration:cli"]],
+    ["tests/integration/clients/cli/shared.test.ts", ["adaptive", "lint"], ["integration:cli"]],
     ["tests/integration/interop/cli-plugin.test.ts", ["adaptive", "lint"], ["integration:interop"]],
     ["tests/integration/transfer/batches.test.ts", ["adaptive", "lint"], ["integration:transfer"]],
-    ["tests/integration/obsidian/platform.test.ts", ["adaptive", "lint"], ["integration:obsidian"]],
+    ["tests/integration/clients/obsidian/platform.test.ts", ["adaptive", "lint"], ["integration:obsidian"]],
     ["tests/harness/clients/new-helper.ts", ["adaptive", "lint"], ["integration:obsidian", "integration:interop", "integration:transfer", "integration:cli"]],
     ["tests/integration/upgrade/images.json", ["docker"]],
     ["tests/integration/upgrade/new.test.ts", ["docker", "lint"]],
@@ -103,9 +111,17 @@ describe("Turbo routes actual Git changes across Rust, Wasm and TypeScript", () 
     ["apps/api/drizzle-do/0001.sql", [...api, ...hosts, "bindings", "simulation"]],
     ["crates/sync-native/src/lib.rs", ["cli", ...hosts, ...rust, "simulation"], allTests.slice(1)],
     ["crates/sync-runtime/src/lib.rs", ["cli", ...shared, ...rust, "plugin", "simulation"]],
-    ["simulation/runner/src/scenarios/shared/actions.rs", [...hosts, ...rust, "simulation"]],
-    ["simulation/runner/scenario-contract.json", [...hosts, ...rust, "simulation"]],
-    ["simulation/runner/scenarios.json", [...hosts, ...rust, "simulation"]],
+    ["simulation/host/src/clock.rs", [...rust, "simulation"]],
+    ["tests/simulation/harness/src/lib.rs", [...rust, "simulation"]],
+    ["simulation/scenarios/catalog.json", [...rust, "simulation", "plugin"]],
+    ["simulation/environments/mobile.json", ["simulation", "plugin"]],
+    ["simulation/config/environment.ts", ["simulation", "plugin", "lint"]],
+    ["tests/simulation/explore.ts", ["simulation", "plugin", "lint"]],
+    ["benchmarks/sync/src/runners/runner.ts", ["plugin", "lint"]],
+    ["tests/simulation/regressions/cases/moves.rs", [...rust, "simulation"]],
+    ["tests/contracts/rust/src/actions.rs", [...hosts, ...rust, "simulation"]],
+    ["tests/contracts/schema/scenario-contract.json", [...hosts, ...rust, "simulation"]],
+    ["tests/contracts/scenarios/moves.json", [...hosts, ...rust, "simulation"]],
     [".github/workflows/sync-tests.yml", ["automation", ...hosts]],
     [".github/workflows/new.yml", ["automation"]],
     [".github/scripts/new.sh", ["automation"]],
@@ -149,8 +165,8 @@ describe("Turbo routes actual Git changes across Rust, Wasm and TypeScript", () 
   }
 
   test("moving and deleting a test checks each affected suite", () => {
-    const before = "tests/integration/wasm/moving.test.ts";
-    const after = "tests/integration/cli/moving.test.ts";
+    const before = "tests/integration/clients/wasm/moving.test.ts";
+    const after = "tests/integration/clients/cli/moving.test.ts";
     for (const dir of [dirname(before), dirname(after)]) mkdirSync(join(cwd, dir), { recursive: true });
     appendFileSync(join(cwd, before), "test('move', () => {});\n");
     commit();

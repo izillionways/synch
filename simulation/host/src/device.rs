@@ -51,17 +51,17 @@ pub struct Device {
     verification_limit: u64,
     pub(crate) directional: bool,
     pub(crate) lookup: bool,
-    #[cfg(test)]
+    #[cfg(feature = "correctness")]
     pub(crate) deferred: Option<String>,
 }
 
 pub struct Peer {
-    #[cfg(feature = "correctness")]
+    #[cfg(feature = "api")]
     pub(crate) peer: u64,
     pub(crate) session: crate::session::Session,
     pub store: Store,
     pub vault: Rc<Vault>,
-    pub remote: Rc<RefCell<Remote>>,
+    pub(crate) remote: Rc<RefCell<Remote>>,
     pub clock: Clock,
     pub budget: ByteBudget<Vec<u8>, Error>,
     pub cipher: Cipher<MappedCrypto<Error>>,
@@ -79,16 +79,6 @@ impl Deref for Device {
 }
 
 impl Device {
-    pub fn new(
-        config: &Config,
-        remote: Rc<RefCell<Remote>>,
-        key: &[u8],
-        first: u64,
-    ) -> Result<Self> {
-        let clock = Clock::new(&config.environment);
-        Self::on_clock(config, remote, key, first, clock)
-    }
-
     pub(crate) fn on_clock(
         config: &Config,
         remote: Rc<RefCell<Remote>>,
@@ -109,16 +99,21 @@ impl Device {
         )
     }
 
-    pub fn restart(&self, key: &[u8]) -> Result<Self> {
-        Self::open(
-            &self.config,
+    pub(crate) fn restart_with_config(&self, key: &[u8], config: &Config) -> Result<Self> {
+        let next = Self::open(
+            config,
             self.remote.clone(),
             key,
             self.next.clone(),
             self.clock.clone(),
             self.store.clone(),
             self.vault.clone(),
-        )
+        )?;
+        #[cfg(feature = "correctness")]
+        next.session
+            .prefer_remote
+            .set(self.session.prefer_remote.get());
+        Ok(next)
     }
 
     fn open(
@@ -139,7 +134,7 @@ impl Device {
         let budget = ByteBudget::for_sync(ResourceProfile::ObsidianDesktop, limits, |s| s.into())?;
         let cache = Rc::new(budget.create_cache(sync_runtime::memory::RETRY_CACHE_BYTES)?);
         let inner = Rc::new(Peer {
-            #[cfg(feature = "correctness")]
+            #[cfg(feature = "api")]
             peer: next.get() >> 32,
             stages: budget.stages(),
             budget,
@@ -156,6 +151,7 @@ impl Device {
                 Zeroizing::new(key.to_vec()),
             ),
         });
+        inner.clock.record(|t, _| t.attach(Rc::downgrade(&inner)));
         let device = Self {
             inner,
             transfer: None,
@@ -163,7 +159,7 @@ impl Device {
             verification_limit: 0,
             directional: false,
             lookup: true,
-            #[cfg(test)]
+            #[cfg(feature = "correctness")]
             deferred: None,
         };
         device.attach()?;
@@ -215,7 +211,7 @@ impl Device {
         }
         self.vault
             .read_listed(path, stat)
-            .await
+            .await?
             .ok_or(Error::SnapshotChanged)
     }
 
@@ -298,6 +294,15 @@ impl Host for Device {
     fn config_path(&self, path: &str) -> Result<rules::ConfigPath> {
         self.block_session()?.policy.config_path(path)
     }
+    #[cfg(feature = "correctness")]
+    fn conflict_policy(&self) -> Result<sync_runtime::conflict::Policy> {
+        use sync_runtime::conflict::Policy;
+        Ok(if self.session.prefer_remote.get() {
+            Policy::PreferRemote
+        } else {
+            Policy::ConflictCopy
+        })
+    }
     async fn list(&self, request: &sync_runtime::pull::Request) -> Result<blocks::Page> {
         self.list_page(request).await
     }
@@ -306,15 +311,9 @@ impl Host for Device {
         &self,
         request: &serde_json::Value,
     ) -> Result<Option<sync_runtime::history::Page>> {
-        self.clock
-            .boundary(crate::harness::Fault::NetworkError)
-            .await?;
-        self.remote
-            .borrow()
-            .engine
-            .as_ref()
-            .ok_or("missing simulation server")?
-            .versions(self.peer, request)
+        serde_json::from_value(self.version_reply(request).await?)
+            .map(Some)
+            .map_err(|e| e.to_string().into())
     }
     async fn commit_batch(&self, items: &[V3Mutation<'_>]) -> Result<BatchReply> {
         self.commit_items(items).await
@@ -364,6 +363,9 @@ impl Host for Device {
     async fn has_displacement_capture(&self, mutation: sync_content::v3::Id) -> Result<bool> {
         Ok(self.vault.has_displacement_capture(mutation))
     }
+    fn supports_capture_restore(&self) -> bool {
+        true
+    }
     async fn move_checked(
         &self,
         from: &str,
@@ -410,7 +412,7 @@ impl Host for Device {
     async fn upload_digest(&self, path: &str, limit: u64) -> Result<(String, u64)> {
         let _hold = self.verification_hold(limit)?;
         let bytes = self.read_bounded(path, limit, false).await?;
-        Ok((crate::digest(&bytes), bytes.len() as u64))
+        Ok((self.clock.hash(&bytes), bytes.len() as u64))
     }
     async fn begin_download(
         &self,

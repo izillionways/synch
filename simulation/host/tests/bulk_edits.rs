@@ -1,6 +1,6 @@
 //! Keep the same-size edit workload distinct from an empty-vault transfer.
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
-use sync_simulation_host::{Config, Device, Environment, Link, Remote, admission, digest};
+use std::collections::BTreeMap;
+use sync_simulation_host::{Config, Environment, Link, RemoteKind, Simulation, admission, digest};
 
 #[test]
 fn offline_edits_cross_multiple_pages_without_serializing_independent_notes() {
@@ -12,11 +12,13 @@ fn offline_edits_cross_multiple_pages_without_serializing_independent_notes() {
                 after_ms: 0,
                 upload: 20 << 20,
                 download: 100 << 20,
+                ..Default::default()
             }],
             stat_ms: 0.05,
             read_ms: 0.2,
             write_ms: 0.5,
             disk_bytes_per_second: 500 << 20,
+            ..Default::default()
         },
         concurrency: 8,
         readers: 4,
@@ -24,9 +26,8 @@ fn offline_edits_cross_multiple_pages_without_serializing_independent_notes() {
         memory_mib: 256,
         file_rules: Default::default(),
     };
-    let remote = Rc::new(RefCell::new(Remote::default()));
-    let key = [42; 32];
-    let sender = Device::new(&config, remote.clone(), &key, 100).unwrap();
+    let simulation = Simulation::new(config, RemoteKind::Memory).unwrap();
+    let sender = simulation.join().unwrap();
     let path = |i| format!("notes/{:02}/{i:06}.md", i % 20);
     let note = |i, fill| {
         let mut body = format!("# File {i}\n").into_bytes();
@@ -42,7 +43,7 @@ fn offline_edits_cross_multiple_pages_without_serializing_independent_notes() {
         }
         sender.checkpoint().await.unwrap();
     });
-    let receiver = sender.replica(&key).unwrap();
+    let receiver = simulation.replica(&sender).unwrap();
     let mut expected = BTreeMap::new();
     for i in 0..COUNT {
         let bytes = note(i, b'y');

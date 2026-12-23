@@ -56,7 +56,7 @@ impl scheduler::Clock for Device {
 }
 
 impl Device {
-    pub(crate) async fn fire_timer(&self, kind: Timer) -> Result<()> {
+    pub async fn fire_timer(&self, kind: Timer) -> Result<()> {
         let timers = &self.session.timers;
         let Some(job) = timers.0.borrow().get(&kind).cloned() else {
             return Ok(());
@@ -67,6 +67,9 @@ impl Device {
             job.deadline.set(self.clock.now() + job.tick.delay());
         } else {
             timers.remove(&job);
+        }
+        if kind == Timer::SyncRetry {
+            self.stats().borrow_mut().retry_count += 1;
         }
         self.session.engine.tick(self, job.tick.clone()).await
     }

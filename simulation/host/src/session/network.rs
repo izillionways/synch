@@ -74,7 +74,7 @@ impl Device {
         }
     }
 
-    pub(crate) fn disconnect(&self) -> Result<()> {
+    pub fn disconnect(&self) -> Result<()> {
         let link = self.link().ok_or("No live connection")?;
         link.events
             .auth
@@ -82,14 +82,14 @@ impl Device {
             .closed(1006, "Connection lost", None)
     }
 
-    pub(crate) fn has_events(&self) -> bool {
+    pub fn has_events(&self) -> bool {
         self.link().is_some_and(|link| {
             let events = &link.events;
             events.ready.get() || events.cursor.get().is_some() || events.pull.get()
         })
     }
 
-    pub(crate) async fn deliver_events(&self) -> Result<()> {
+    pub async fn deliver_events(&self) -> Result<()> {
         let Some(link) = self.link() else {
             return Ok(());
         };

@@ -1,4 +1,4 @@
-use crate::{Device, Error, Result, device::vault_id, digest, store::Store};
+use crate::{Device, Error, Result, device::vault_id, store::Store};
 use std::rc::Rc;
 use sync_content::v3::{Metadata, Revision};
 use sync_runtime::{
@@ -101,10 +101,21 @@ impl Events for Local {
         store::query(&self.device.store, query).await
     }
     async fn commit(&self, op: Op) -> Result<()> {
+        #[cfg(feature = "correctness")]
+        self.device
+            .faults()
+            .pause(crate::control::Boundary::BeforeLocalCommit)
+            .await;
         store::run(&self.device.store, op)
             .await?
             .then_some(())
-            .ok_or_else(|| self.device.store.stale())
+            .ok_or_else(|| self.device.store.stale())?;
+        #[cfg(feature = "correctness")]
+        self.device
+            .faults()
+            .pause(crate::control::Boundary::AfterLocalCommit)
+            .await;
+        Ok(())
     }
 }
 
@@ -134,18 +145,18 @@ impl Observer for Local {
                 required: stat.size,
             });
         }
-        let Some(bytes) = vault.read_listed(&self.path, stat).await else {
+        let Some(bytes) = vault.read_listed(&self.path, stat).await? else {
             return Err(self.device.store.stale());
         };
         Ok(FileRead::Ready(Content {
-            hash: digest(&bytes),
+            hash: self.device.clock.hash(&bytes),
             stat: Some(stat),
         }))
     }
 }
 
 pub struct Listing {
-    #[cfg(test)]
+    #[cfg(feature = "correctness")]
     deferred: Option<String>,
     local: Local,
     files: Vec<(String, Stat)>,
@@ -161,7 +172,7 @@ impl Device {
             .map(|(path, file)| (path.clone(), file.stat()))
             .collect();
         Listing {
-            #[cfg(test)]
+            #[cfg(feature = "correctness")]
             deferred: self.deferred.clone(),
             local: Local {
                 device: self.clone(),
@@ -171,8 +182,8 @@ impl Device {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn scan_deferring(&self, path: &str) -> Result<ScanResult> {
+    #[cfg(feature = "correctness")]
+    pub async fn scan_deferring(&self, path: &str) -> Result<ScanResult> {
         let mut device = self.clone();
         device.deferred = Some(path.to_owned());
         operations::queue_scan(device)?.await
@@ -182,7 +193,7 @@ impl Device {
         self.scan_with_lookup(true).await
     }
 
-    pub(crate) async fn scan_with_lookup(&self, lookup: bool) -> Result<ScanResult> {
+    pub async fn scan_with_lookup(&self, lookup: bool) -> Result<ScanResult> {
         let mut device = self.clone();
         device.lookup = lookup;
         operations::queue_scan(device)?.await
@@ -192,7 +203,7 @@ impl Device {
         self.observe_change(path, change).await.map(drop)
     }
 
-    pub(crate) async fn observe_change(&self, path: &str, mut change: Change) -> Result<bool> {
+    pub async fn observe_change(&self, path: &str, mut change: Change) -> Result<bool> {
         // Check both ends of a move. Moving outside the selection can still
         // remove a tracked source without granting access to the destination.
         let rules = &self.session.selection.rules;
@@ -369,7 +380,7 @@ impl Scan for Listing {
     fn local(&self) -> &Self::Local {
         &self.local
     }
-    #[cfg(test)]
+    #[cfg(feature = "correctness")]
     fn can_hash(&self, file: &Listed) -> bool {
         self.deferred.as_deref() != Some(&file.path)
     }
@@ -386,12 +397,16 @@ impl Scan for Listing {
     }
     async fn files(&self, _: FileSource, offset: usize, count: usize) -> Result<Vec<Listed>> {
         // One indexed metadata page, with no file bodies.
-        #[cfg(all(test, feature = "correctness"))]
+        #[cfg(feature = "correctness")]
         self.local
             .device
             .clock
             .1
-            .pause(crate::harness::Boundary::Listing)
+            .pause(if offset == 0 {
+                crate::control::Boundary::Listing
+            } else {
+                crate::control::Boundary::NextPage
+            })
             .await;
         self.local.device.clock.stat().await;
         self.local.device.stats().borrow_mut().list_pages += 1;
@@ -425,17 +440,27 @@ impl Scan for Listing {
     async fn hash(&self, _: &(), file: &Listed) -> Result<String> {
         let device = &self.local.device;
         let size = file.stat.size as u64;
+        let admission = device.clock.queue(crate::trace::Kind::HashAdmission);
         let _grant = device.budget.request_hash(size).await?;
+        admission.start();
+        admission.complete(0);
         let start = device.clock.now();
         let bytes = device
             .vault
             .read_listed(&file.path, file.stat)
-            .await
+            .await?
             .ok_or_else(|| self.stale())?;
+        // The host has accepted this immutable read. A later save can
+        // race hashing without causing a second filesystem check.
+        #[cfg(feature = "correctness")]
+        device
+            .faults()
+            .pause(crate::control::Boundary::ReadComplete)
+            .await;
         let end = device.clock.now();
         device
             .budget
             .scan_completed(start, end, size, end - start, 0.);
-        Ok(digest(&bytes))
+        Ok(device.clock.hash(&bytes))
     }
 }
