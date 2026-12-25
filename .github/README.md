@@ -31,7 +31,7 @@ This image contains the **self-hosted Synch server**. Install Synchrun separatel
 | Container port | `8787/tcp` |
 | Persistent data | `/data` |
 
-GitHub Actions checks for new upstream stable releases every hour, syncs the fork and release tag, and builds and publishes the image. A startup check runs before publication. Scheduled runs may be delayed. Publishing an image does not update containers already running on your server.
+GitHub Actions checks for new upstream stable releases once a day at 00:23 UTC, syncs the fork and release tag, and builds and publishes the image. A startup check runs before publication. Scheduled runs may be delayed. Publishing an image does not update containers already running on your server.
 
 ### Run the image
 
@@ -130,7 +130,7 @@ Synch 和 Synchrun 的功能由 **hjinco 及上游贡献者**开发，本仓库�
 | 容器端口 | `8787/tcp` |
 | 持久化数据目录 | `/data` |
 
-GitHub Actions 每小时检查上游的新正式版本，同步 fork 和版本标签，并自动构建、发布镜像。发布前执行启动检查，定时调度可能延迟。镜像发布后，已经运行的容器仍需自行更新。
+GitHub Actions 每天北京时间 08:23 检查上游的新正式版本，同步 fork 和版本标签，并自动构建、发布镜像。发布前执行启动检查，定时调度可能延迟。镜像发布后，已经运行的容器仍需自行更新。
 
 ### 使用镜像
 

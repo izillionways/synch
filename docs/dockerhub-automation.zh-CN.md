@@ -2,7 +2,7 @@
 
 Fork：<https://github.com/izillionways/synch>。镜像：`zillionways/synch`。构建文件：`.github/workflows/dockerhub.yml`。
 
-- 每小时第 23 分钟（UTC）查询 `hjinco/synch` 的最新正式版 Release，跳过草稿和预发布版。
+- 每天北京时间 08:23（UTC 00:23）查询 `hjinco/synch` 的最新正式版 Release，跳过草稿和预发布版。
 - 检测到新版本后，使用 Git 合并上游 `main` 到 fork，并通过仓库专用 SSH Deploy Key 推送，保留 fork 的自动化文件；冲突会使任务失败，不会强制覆盖。
 - 每次检查都会同步最新正式版的 Git Tag，并核对它与上游标签的提交一致。标签冲突时停止，不强制覆盖；GitHub Release 页面及其插件附件不会复制到 fork。
 - 镜像始终从该 Release 对应的准确完整源码提交构建。旧版本直接使用标签提交；从 `0.6.0` 起，标签仅包含插件源码快照，改用快照中 `release-source.json` 的 `commit` 字段定位完整源码。元数据无效时停止，不回退到 `main`；发布记录和镜像 revision 标签保存实际构建提交。

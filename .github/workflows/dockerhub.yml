@@ -2,7 +2,7 @@ name: Sync upstream and publish Docker Hub
 
 on:
   schedule:
-    - cron: '23 * * * *'
+    - cron: '23 0 * * *'
   workflow_dispatch:
     inputs:
       force:
