@@ -124,7 +124,7 @@ jobs:
             --env AUTH_ALLOWED_EMAILS=ci@example.com \
             synch-api:smoke
           trap 'docker rm --force --volumes synch-api-smoke >/dev/null' EXIT
-          for attempt in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl --fail --silent http://127.0.0.1:8787/health; then
               exit 0
             fi
