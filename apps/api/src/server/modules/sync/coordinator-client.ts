@@ -1,4 +1,5 @@
 import type {
+	StorageStatusSnapshot,
 	SyncPauseState,
 	SyncRepairResult,
 	VaultAccessDecision,
@@ -50,10 +51,11 @@ export class CoordinatorClient {
 		});
 	}
 
-	async resumeSync(vaultId: string): Promise<void> {
+	async resumeSync(vaultId: string): Promise<{ syncPause: SyncPauseState | null }> {
 		const response = await this.request(vaultId, "sync-resume-client", { method: "POST" });
 		if (response.status === 409 || response.status === 503) throw new SyncAccessApplicationError("sync_paused");
 		if (!response.ok) throw new Error(`failed to resume sync: ${response.status}`);
+		return response.json<{ syncPause: SyncPauseState | null }>();
 	}
 
 	async refreshSharingAccess(vaultId: string): Promise<void> {
@@ -104,6 +106,12 @@ export class CoordinatorClient {
 				body?.message ?? "Vault access could not be verified",
 			);
 		}
+	}
+
+	async readStorageStatus(vaultId: string): Promise<StorageStatusSnapshot> {
+		const response = await this.request(vaultId, "storage");
+		if (!response.ok) throw new Error(`failed to read storage status: ${response.status}`);
+		return response.json<StorageStatusSnapshot>();
 	}
 
 	async readSyncPause(vaultId: string): Promise<SyncPauseState | null> {

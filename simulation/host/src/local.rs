@@ -1,3 +1,7 @@
+#[cfg(feature = "correctness")]
+mod verification;
+#[cfg(feature = "correctness")]
+use crate::replay::events::{Status, Work};
 use crate::{Device, Error, Result, device::vault_id, store::Store};
 use std::rc::Rc;
 use sync_content::v3::{Metadata, Revision};
@@ -6,7 +10,7 @@ use sync_runtime::{
     coordinator::Store as _,
     local::{
         Paths,
-        events::{self, Change, Content, Events, FileRead, Observer, Outcome},
+        events::{self, Change, Content, Decision, Events, FileRead, Observer, Outcome},
     },
     memory::ContentReservation,
     mutation::{self, Writer},
@@ -26,6 +30,8 @@ use sync_vault_store::{self as store, Op, Pending, Row, Stat, read};
 pub struct Local {
     device: Device,
     path: String,
+    #[cfg(feature = "correctness")]
+    expected: Option<Rc<verification::Edit>>,
 }
 
 impl Writer for Local {
@@ -122,6 +128,12 @@ impl Events for Local {
 impl Observer for Local {
     type Reservation = (u64, ContentReservation<Vec<u8>, Error>);
     #[cfg(feature = "correctness")]
+    fn before_record(&self) {
+        if let Some(edit) = &self.expected {
+            edit.capture_locked_owner(&self.device);
+        }
+    }
+    #[cfg(feature = "correctness")]
     fn scan_pending(&self) -> bool {
         self.device.session.engine.scan_pending()
     }
@@ -177,6 +189,8 @@ impl Device {
             local: Local {
                 device: self.clone(),
                 path: String::new(),
+                #[cfg(feature = "correctness")]
+                expected: None,
             },
             files,
         }
@@ -186,7 +200,7 @@ impl Device {
     pub async fn scan_deferring(&self, path: &str) -> Result<ScanResult> {
         let mut device = self.clone();
         device.deferred = Some(path.to_owned());
-        operations::queue_scan(device)?.await
+        device.run_scan().await
     }
 
     pub async fn scan(&self) -> Result<ScanResult> {
@@ -196,14 +210,60 @@ impl Device {
     pub async fn scan_with_lookup(&self, lookup: bool) -> Result<ScanResult> {
         let mut device = self.clone();
         device.lookup = lookup;
-        operations::queue_scan(device)?.await
+        device.run_scan().await
+    }
+
+    async fn run_scan(self) -> Result<ScanResult> {
+        #[cfg(feature = "correctness")]
+        let op = self.clock.started(Work::Scan);
+        let result = match operations::queue_scan(self) {
+            Ok(scan) => scan.await,
+            Err(e) => Err(e),
+        };
+        #[cfg(feature = "correctness")]
+        if let Some(op) = op {
+            op.result(&result, |scan| Status::Scanned {
+                scanned: scan.files_scanned,
+                upserts: scan.files_queued_for_upsert,
+                deletes: scan.files_queued_for_delete,
+            });
+        }
+        result
     }
 
     pub async fn observe(&self, path: &str, change: Change) -> Result<()> {
         self.observe_change(path, change).await.map(drop)
     }
 
-    pub async fn observe_change(&self, path: &str, mut change: Change) -> Result<bool> {
+    pub async fn observe_change(&self, path: &str, change: Change) -> Result<bool> {
+        let decision = self.observe_decision(path, change).await?;
+        match decision {
+            Decision::Suppressed | Decision::Deferred | Decision::NotApplicable => {
+                Err(Error::IgnoredEdit(decision))
+            }
+            decision => Ok(decision.schedules_work()),
+        }
+    }
+
+    pub async fn observe_decision(&self, path: &str, change: Change) -> Result<Decision> {
+        #[cfg(feature = "correctness")]
+        let op = self.clock.started(Work::Watch((&change).into()));
+        let result = self.submit_change(path, change).await;
+        #[cfg(feature = "correctness")]
+        if let Some(op) = op {
+            op.result(&result, |decision| match decision {
+                Decision::Excluded => Status::Excluded,
+                Decision::UntrackedDelete | Decision::DraftRemoved => Status::UntrackedDelete,
+                Decision::Suppressed | Decision::Deferred | Decision::NotApplicable => {
+                    Status::Failed(crate::replay::events::Problem::IgnoredEdit)
+                }
+                _ => Status::Complete,
+            });
+        }
+        result
+    }
+
+    async fn submit_change(&self, path: &str, mut change: Change) -> Result<Decision> {
         // Check both ends of a move. Moving outside the selection can still
         // remove a tracked source without granting access to the destination.
         let rules = &self.session.selection.rules;
@@ -216,17 +276,15 @@ impl Device {
             *from_included &= rules.included(old_path);
             *has_file &= rules.included(path);
             if !*from_included && !*has_file {
-                return Ok(false);
+                return Ok(Decision::Excluded);
             }
         } else if !rules.included(path) {
-            return Ok(false);
+            return Ok(Decision::Excluded);
         }
         let event = WatchEvent { path, change };
-        match operations::events::submit(self.clone(), event)?.await? {
-            "queued" => Ok(true),
-            "untracked-delete" => Ok(false),
-            _ => Err(Error::IgnoredEdit),
-        }
+        Ok(operations::events::submit_detailed(self.clone(), event)?
+            .await?
+            .map_or(Decision::NotApplicable, |outcome| outcome.decision))
     }
 }
 
@@ -348,11 +406,15 @@ impl EventHost for Device {
         _: Option<()>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Outcome> {
+        #[cfg(feature = "correctness")]
+        let expected = Rc::new(verification::Edit::new(&path, &change));
         let local = Local {
             device: self.clone(),
             path: path.clone(),
+            #[cfg(feature = "correctness")]
+            expected: Some(expected.clone()),
         };
-        attachment
+        let outcome = attachment
             .observe(
                 self.session.engine.event_gate(),
                 path,
@@ -360,7 +422,10 @@ impl EventHost for Device {
                 check,
                 |store| Ok((store, local, false)),
             )
-            .await
+            .await?;
+        #[cfg(feature = "correctness")]
+        expected.verify(self, outcome.decision)?;
+        Ok(outcome)
     }
     fn record(&self, _: &QueuedEvent<'_>) -> Result<()> {
         Ok(())
@@ -440,8 +505,8 @@ impl Scan for Listing {
     async fn hash(&self, _: &(), file: &Listed) -> Result<String> {
         let device = &self.local.device;
         let size = file.stat.size as u64;
-        let admission = device.clock.queue(crate::trace::Kind::HashAdmission);
-        let _grant = device.budget.request_hash(size).await?;
+        let mut admission = device.clock.queue(crate::trace::Kind::HashAdmission);
+        let _grant = admission.check(device.budget.request_hash(size).await)?;
         admission.start();
         admission.complete(0);
         let start = device.clock.now();

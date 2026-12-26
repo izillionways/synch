@@ -1955,6 +1955,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sync-core"
+version = "0.1.0"
+dependencies = [
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "sync-diagnostics"
 version = "0.1.0"
 dependencies = [
@@ -2046,6 +2053,7 @@ dependencies = [
  "futures-util",
  "serde",
  "sync-platform",
+ "sync-scheduler",
 ]
 
 [[package]]
@@ -2074,6 +2082,7 @@ dependencies = [
  "sha2",
  "syn 3.0.10",
  "sync-content",
+ "sync-core",
  "sync-diagnostics",
  "sync-merge",
  "sync-native",
@@ -2081,6 +2090,7 @@ dependencies = [
  "sync-protocol",
  "sync-resources",
  "sync-rules",
+ "sync-scheduler",
  "sync-vault-io",
  "sync-vault-store",
  "zeroize",
@@ -2102,6 +2112,13 @@ dependencies = [
  "sync-vault-store",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "sync-scheduler"
+version = "0.1.0"
+dependencies = [
+ "sync-core",
 ]
 
 [[package]]

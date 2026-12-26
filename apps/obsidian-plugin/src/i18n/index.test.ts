@@ -8,18 +8,18 @@ describe("Synch i18n", () => {
     resetObsidianMocks();
   });
 
-  it("defaults unsupported languages to English", () => {
-    setLanguage("fr");
+  it.each([
+    ["fr", "en", "Sync"],
+    ["ko-KR", "ko", "동기화"],
+    ["ja-JP", "ja", "同期"],
+    ["zh-CN", "zh-cn", "同步"],
+    ["zh-TW", "zh-tw", "同步"],
+    ["de-DE", "de", "Synchronisierung"],
+  ] as const)("maps Obsidian language %s to locale %s and its sync label", (language, locale, label) => {
+    setLanguage(language);
 
-    expect(getSynchLocale()).toBe("en");
-    expect(t("sync.label")).toBe("Sync");
-  });
-
-  it("uses Korean for ko language codes", () => {
-    setLanguage("ko-KR");
-
-    expect(getSynchLocale()).toBe("ko");
-    expect(t("sync.label")).toBe("동기화");
+    expect(getSynchLocale()).toBe(locale);
+    expect(t("sync.label")).toBe(label);
   });
 
   it("localizes cursor mismatch errors without exposing the server message", () => {
@@ -56,31 +56,44 @@ describe("Synch i18n", () => {
     );
   });
 
-  it("uses Japanese for ja language codes", () => {
-    setLanguage("ja-JP");
+  it.each([
+    ["en", "en"],
+    ["ko", "ko-KR"],
+    ["ja", "ja-JP"],
+    ["de", "de-DE"],
+    ["zh-tw", "zh-TW"],
+    ["zh-cn", "zh-CN"],
+  ] as const)("maps all 6 documented backend error codes in %s without exposing raw server strings", (_locale, language) => {
+    setLanguage(language);
+    const codes = [
+      "sync_paused",
+      "sharing_suspended",
+      "quota_exceeded",
+      "vault_limit_exceeded",
+      "vault_access_denied",
+      "cursor_ahead_of_server",
+    ] as const;
 
-    expect(getSynchLocale()).toBe("ja");
-    expect(t("sync.label")).toBe("同期");
+    for (const code of codes) {
+      const result = formatErrorNotice(
+        Object.assign(new Error("raw english server message"), { code }),
+        "error.autoSync",
+      );
+      expect(result).not.toContain("raw english server message");
+      expect(result.length).toBeGreaterThan(0);
+    }
   });
 
-  it("uses simplified Chinese for zh-CN language codes", () => {
-    setLanguage("zh-CN");
+  it.each(["unknown_future_code", "constructor"])("localizes unknown error code %s", (code) => {
+    setLanguage("ko-KR");
 
-    expect(getSynchLocale()).toBe("zh-cn");
-    expect(t("sync.label")).toBe("同步");
-  });
-
-  it("uses traditional Chinese for zh-TW language codes", () => {
-    setLanguage("zh-TW");
-
-    expect(getSynchLocale()).toBe("zh-tw");
-    expect(t("sync.label")).toBe("同步");
-  });
-
-  it("uses German for de language codes", () => {
-    setLanguage("de-DE");
-
-    expect(getSynchLocale()).toBe("de");
-    expect(t("sync.label")).toBe("Synchronisierung");
+    const result = formatErrorNotice(
+      Object.assign(new Error("raw english server message"), { code }),
+      "error.autoSync",
+    );
+    expect(result).toBe(
+      t("error.unknownCode", { context: t("error.autoSync"), code }),
+    );
+    expect(result).not.toContain("raw english server message");
   });
 });

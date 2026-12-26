@@ -1,22 +1,23 @@
 import { normalizeSyncConflictPolicy, type SyncFileRules, type VaultConfigSyncRules } from "@synch/sync-runtime/rules";
 import type {
   App,
+  ButtonComponent,
   SettingDefinition,
   SettingDefinitionItem,
 } from "obsidian";
 
 import { getServerDeployment } from "../../config";
 import { t } from "../../i18n";
+import { confirmSignOut } from "../modals/confirm-modal";
+import { isBillingManagerRole } from "./format";
 import type { ServerVersionRow } from "./server-version";
 import type { SynchSettingsController } from "./controller";
 import {
   getPluginUpdateRowContent,
   populateAuthenticationSetting,
   populateDeletedFilesSetting,
-  populateExcludedFolderRow,
-  populateExcludedFoldersSetting,
-  populateHiddenFolderRow,
-  populateHiddenFoldersSetting,
+  populateFolderRuleRow,
+  populateFolderRuleSetting,
   populatePluginUpdateSetting,
   populateServerModeSetting,
   populateServerUrlSetting,
@@ -27,6 +28,7 @@ import {
   populateSyncStatusSetting,
   populateVaultConnectSetting,
   addVaultDisconnectButton,
+  populateRemoteVaultSetting,
   populateVaultManageSetting,
   type ApiBaseUrlSettingOptions,
 } from "./sections";
@@ -53,7 +55,10 @@ export interface SynchSettingDefinitionsHost {
   serverVersion: ServerVersionRow;
   controller: SynchSettingsController;
   showSelfHostedServerUrl: boolean | null;
+  setSignInButton(button: ButtonComponent): void;
   setShowSelfHostedServerUrl(value: boolean): void;
+  isRetryingConnection: boolean;
+  setRetryingConnection(value: boolean): void;
   requestRefresh(): void;
   setSyncRowControls(controls: SyncRowSettingControls | null): void;
   setStorageRowControls(controls: StorageRowSettingControls | null): void;
@@ -84,8 +89,9 @@ export function buildSynchSettingDefinitions(
 
   const hasAuthenticatedSession = controller.hasAuthenticatedSession();
   const hasConnectedRemoteVault = controller.hasConnectedRemoteVault();
+  const apiBaseUrl = controller.getApiBaseUrl();
   const isOfficialCloud =
-    getServerDeployment(controller.getApiBaseUrl()) === "official_cloud";
+    getServerDeployment(apiBaseUrl) === "official_cloud";
   const isDeviceLoginInProgress = controller.isDeviceLoginInProgress();
   const serverCompatibility = controller.getServerCompatibilityStatus();
   const syncBlocked = serverCompatibility.state !== "idle" &&
@@ -100,23 +106,12 @@ export function buildSynchSettingDefinitions(
   void controller.ensureCommunityPluginUpdateCheck();
 
   if (authReadiness.state === "pending_network") {
-    return [
-      ...pluginUpdateDefinitions(host),
-      {
-        name: t("network.required"),
-        desc: t("network.requiredDesc"),
-      },
-    ];
+    return buildPendingNetworkDefinitions(host, apiBaseUrl, isOfficialCloud);
   }
 
   const definitions: SettingDefinitionItem<SynchSettingControlKey>[] = [
     ...pluginUpdateDefinitions(host),
   ];
-
-  const serverVersion: SettingDefinition<SynchSettingControlKey> = {
-    name: t("server.version"),
-    render: (setting) => host.serverVersion.render(setting, controller.getApiBaseUrl()),
-  };
 
   if (!hasAuthenticatedSession) {
     const apiBaseUrlOptions: ApiBaseUrlSettingOptions = {
@@ -139,37 +134,30 @@ export function buildSynchSettingDefinitions(
           render: (setting) => {
             populateAuthenticationSetting(
               setting,
+              host.app,
               controller,
               isDeviceLoginInProgress,
               requestRefresh,
+              (button) => host.setSignInButton(button),
             );
           },
         },
       ],
     });
 
-    const serverItems: SettingDefinition<SynchSettingControlKey>[] = [
-      {
-        name: t("server.mode"),
-        render: (setting) => {
-          populateServerModeSetting(setting, controller, apiBaseUrlOptions);
-        },
-      },
-    ];
-    if (apiBaseUrlOptions.showSelfHostedServerUrl) {
+    const serverItems = serverControls(controller, apiBaseUrlOptions);
+    if (!isOfficialCloud) {
       serverItems.push({
-        name: t("server.url"),
-        render: (setting) => {
-          populateServerUrlSetting(setting, controller, apiBaseUrlOptions);
-        },
+        name: t("server.version"),
+        render: (setting) => host.serverVersion.render(setting, apiBaseUrl),
       });
     }
-    if (!isOfficialCloud) serverItems.push(serverVersion);
     definitions.push({
       type: "group",
       heading: t("server.heading"),
       items: serverItems,
     });
+    definitions.push(...diagnosticsDefinitions(host));
     return definitions;
   }
 
@@ -189,7 +177,7 @@ export function buildSynchSettingDefinitions(
               .setButtonText(t("plugin.retryServer"))
               .onClick(() => controller.syncNow()));
           }
-          addVaultDisconnectButton(setting, controller, requestRefresh);
+          addVaultDisconnectButton(setting, host.app, controller, requestRefresh);
         }
       },
     });
@@ -204,10 +192,14 @@ export function buildSynchSettingDefinitions(
   } else {
     definitions.push({
       name: t("sync.label"),
-      aliases: [t("sync.start"), t("sync.stop"), t("sync.now"), t("sync.disconnect"), t("vault.disconnect")],
+      aliases: [
+        t("sync.start"),
+        t("sync.stop"),
+        t("sync.now"),
+        t("plugin.retryServer"),
+      ],
       render: (setting) => {
         void controller.ensureVaultSettings();
-        addVaultDisconnectButton(setting, controller, requestRefresh);
         host.setSyncRowControls(populateSyncStatusSetting(setting, controller));
       },
     });
@@ -221,27 +213,42 @@ export function buildSynchSettingDefinitions(
     });
   }
 
-  if (!isOfficialCloud) definitions.push(serverVersion);
-
-  // Onboarding follows the current connection state, including after disconnect.
-  if (!hasConnectedRemoteVault) {
+  if (!isOfficialCloud) {
+    const description = t("server.currentSignedInDesc", { url: apiBaseUrl });
     definitions.push({
-      name: t("authentication"),
-      render: (setting) => {
-        populateAuthenticationSetting(
-          setting,
-          controller,
-          isDeviceLoginInProgress,
-          requestRefresh,
-        );
-      },
+      name: t("server.current"),
+      aliases: [t("server.version")],
+      render: (setting) => host.serverVersion.render(setting, apiBaseUrl, description),
     });
-    return definitions;
   }
 
   const organizationRole = controller.getOrganizationRole();
+  const isBillingManager = isBillingManagerRole(organizationRole);
+  const showSubscription = isOfficialCloud &&
+    (isBillingManager || (!hasConnectedRemoteVault && organizationRole === null));
+  const authentication: SettingDefinition<SynchSettingControlKey> = {
+    name: t("authentication"),
+    aliases: [t("auth.signOut")],
+    render: (setting) => {
+      populateAuthenticationSetting(setting, host.app, controller, isDeviceLoginInProgress, requestRefresh);
+    },
+  };
 
-  if (isOfficialCloud && organizationRole === "owner") {
+  if (hasConnectedRemoteVault) {
+    definitions.push({
+      type: "group",
+      heading: t("account"),
+      items: [
+        authentication,
+        {
+          name: t("vault.remote"),
+          aliases: [t("sync.disconnect"), t("vault.disconnect")],
+          render: (setting) => populateRemoteVaultSetting(setting, host.app, controller, requestRefresh),
+        },
+      ],
+    });
+  }
+  if (showSubscription) {
     definitions.push({
       name: t("subscription.label"),
       render: (setting) => {
@@ -250,20 +257,20 @@ export function buildSynchSettingDefinitions(
       },
     });
   }
+  if (!hasConnectedRemoteVault) {
+    definitions.push(authentication, ...diagnosticsDefinitions(host));
+    return definitions;
+  }
 
   // Older self-hosted servers lack organization discovery but still support
   // vault management. Keep that capability separate from a verified role.
   const legacyVaultManagement =
     !isOfficialCloud && controller.isOrganizationRoleApiUnavailable();
-  if (organizationRole === "owner" || organizationRole === "admin" || legacyVaultManagement) {
+  if (isBillingManager || legacyVaultManagement) {
     definitions.push({
       name: t("vault.manage"),
       desc: t("vault.manageDesc"),
       render: (setting) => {
-        // Admins still need the plan status to show the sharing action.
-        if (isOfficialCloud && organizationRole === "admin") {
-          void controller.ensureSubscriptionStatusCheck();
-        }
         populateVaultManageSetting(setting, controller);
       },
     });
@@ -309,10 +316,7 @@ export function buildSynchSettingDefinitions(
     });
   }
 
-  definitions.push({
-    name: t("diagnostics.header"),
-    render: setting => populateSyncDiagnosticsSetting(setting, host.app, controller),
-  });
+  definitions.push(...diagnosticsDefinitions(host));
 
   return definitions;
 }
@@ -394,12 +398,13 @@ function buildFileSyncItems(
     {
       name: t("excluded.header"),
       render: (setting) => {
-        populateExcludedFoldersSetting(
+        populateFolderRuleSetting(
           setting,
           host.app,
           controller,
           requestRefresh,
           fileRules,
+          "excluded",
         );
       },
     },
@@ -410,7 +415,14 @@ function buildFileSyncItems(
       name: folder,
       searchable: false,
       render: (setting) => {
-        populateExcludedFolderRow(setting, controller, requestRefresh, fileRules, folder);
+        populateFolderRuleRow(
+          setting,
+          controller,
+          requestRefresh,
+          fileRules,
+          folder,
+          "excluded",
+        );
       },
     });
   }
@@ -418,12 +430,13 @@ function buildFileSyncItems(
   items.push({
     name: t("hiddenFolders.header"),
     render: (setting) => {
-      populateHiddenFoldersSetting(
+      populateFolderRuleSetting(
         setting,
         host.app,
         controller,
         requestRefresh,
         fileRules,
+        "hidden",
       );
     },
   });
@@ -433,7 +446,14 @@ function buildFileSyncItems(
       name: folder,
       searchable: false,
       render: (setting) => {
-        populateHiddenFolderRow(setting, controller, requestRefresh, fileRules, folder);
+        populateFolderRuleRow(
+          setting,
+          controller,
+          requestRefresh,
+          fileRules,
+          folder,
+          "hidden",
+        );
       },
     });
   }
@@ -507,6 +527,120 @@ function buildFileSyncItems(
   }
 
   return items;
+}
+
+function serverControls(
+  controller: SynchSettingsController,
+  options: ApiBaseUrlSettingOptions,
+): SettingDefinition<SynchSettingControlKey>[] {
+  const items: SettingDefinition<SynchSettingControlKey>[] = [
+    {
+      name: t("server.mode"),
+      render: (setting) => populateServerModeSetting(setting, controller, options),
+    },
+  ];
+  if (options.showSelfHostedServerUrl) {
+    items.push({
+      name: t("server.url"),
+      render: (setting) => populateServerUrlSetting(setting, controller, options),
+    });
+  }
+  return items;
+}
+
+function buildPendingNetworkDefinitions(
+  host: SynchSettingDefinitionsHost,
+  apiBaseUrl: string,
+  isOfficialCloud: boolean,
+): SettingDefinitionItem<SynchSettingControlKey>[] {
+  const { controller } = host;
+  const signOut: SettingDefinition<SynchSettingControlKey> = {
+    name: isOfficialCloud ? t("account") : t("server.current"),
+    desc: isOfficialCloud ? "" : t("server.currentSignedInDesc", { url: apiBaseUrl }),
+    render: (setting) => {
+      setting.addButton((button) =>
+        button.setButtonText(t("auth.signOut")).setDestructive().onClick(async () => {
+          if (!(await confirmSignOut(host.app))) return;
+          button.setDisabled(true);
+          try {
+            await controller.signOutDevice();
+          } finally {
+            host.requestRefresh();
+          }
+        }),
+      );
+    },
+  };
+
+  const accountOrServer: SettingDefinitionItem<SynchSettingControlKey> = isOfficialCloud
+    ? signOut
+    : {
+        type: "group",
+        heading: t("server.heading"),
+        items: [
+          signOut,
+          ...serverControls(controller, {
+            canChangeApiBaseUrl: false,
+            hasConnectedRemoteVault: false,
+            isDeviceLoginInProgress: false,
+            showSelfHostedServerUrl: true,
+            onShowSelfHostedServerUrlChange: () => {},
+          }),
+        ],
+      };
+
+  return [
+    ...pluginUpdateDefinitions(host),
+    {
+      name: t("network.required"),
+      desc: isOfficialCloud
+        ? t("network.requiredDesc")
+        : t("network.unreachableDesc", { url: apiBaseUrl }),
+      render: (setting) => {
+        setting.addButton((button) => {
+          button
+            .setCta()
+            .setButtonText(
+              host.isRetryingConnection
+                ? t("network.checking")
+                : t("plugin.retryServer"),
+            )
+            .setDisabled(host.isRetryingConnection)
+            .onClick(async () => {
+              if (host.isRetryingConnection) return;
+              host.setRetryingConnection(true);
+              button.setDisabled(true).setButtonText(t("network.checking"));
+              try {
+                await controller.retryConnection();
+              } finally {
+                host.setRetryingConnection(false);
+                host.requestRefresh();
+              }
+            });
+        });
+      },
+    },
+    accountOrServer,
+    ...diagnosticsDefinitions(host),
+  ];
+}
+
+function diagnosticsDefinitions(
+  host: SynchSettingDefinitionsHost,
+): SettingDefinitionItem<SynchSettingControlKey>[] {
+  return [
+    {
+      type: "group",
+      heading: t("diagnostics.groupHeading"),
+      items: [
+        {
+          name: t("diagnostics.header"),
+          render: (setting) =>
+            populateSyncDiagnosticsSetting(setting, host.app, host.controller),
+        },
+      ],
+    },
+  ];
 }
 
 /**

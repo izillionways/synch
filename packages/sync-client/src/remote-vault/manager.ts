@@ -1,5 +1,5 @@
 import { createPasswordWrappedRemoteVaultKey } from "@synch/vault-crypto";
-import { OrganizationApiUnavailableError } from "../sharing/client";
+import { OrganizationApiUnavailableError, type SharingOrganizationSummary } from "../sharing/client";
 import { RemoteVaultClient } from "./client";
 import { type BootstrapRemoteVaultInput, type CreateRemoteVaultInput, validateCreateInput } from "./input";
 import { findPasswordWrapper, unwrapRemoteVaultKey } from "./keys";
@@ -47,9 +47,13 @@ export class RemoteVaultManager {
     this.remoteVaultClient = deps.remoteVaultClient;
   }
 
+  private getVaultName(): string | undefined {
+    return this.deps.getCachedVaultName?.() ?? this.session?.summary.vaultName;
+  }
+
   getRemoteVaultStatus(): RemoteVaultStatus {
     if (this.session) {
-      return { state: "loaded", label: this.session.summary.vaultName ?? this.session.summary.vaultId };
+      return { state: "loaded", label: this.getVaultName() ?? this.session.summary.vaultId };
     }
 
     const storedVaultId = this.deps.getStoredRemoteVaultId();
@@ -82,8 +86,7 @@ export class RemoteVaultManager {
   }
 
   async disconnectRemoteVault(options: { notify?: boolean } = {}): Promise<void> {
-    const label = this.deps.getCachedVaultName?.() ?? this.session?.summary.vaultName ??
-      this.getRemoteVaultId() ?? this.deps.getStoredRemoteVaultId();
+    const label = this.getVaultName() ?? this.getRemoteVaultId() ?? this.deps.getStoredRemoteVaultId();
     this.session = null;
     await this.deps.saveStoredRemoteVaultKeySecret(null);
     this.deps.refreshUi();
@@ -116,7 +119,7 @@ export class RemoteVaultManager {
     return listed.vaults;
   }
 
-  async listCreatableOrganizations(): Promise<{ id: string; name: string }[]> {
+  async listCreatableOrganizations(): Promise<SharingOrganizationSummary[]> {
     this.ensureAuthenticated();
     try {
       return (await this.remoteVaultClient.listOrganizations(

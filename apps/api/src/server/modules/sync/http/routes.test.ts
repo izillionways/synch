@@ -1,6 +1,6 @@
 import { testId } from "../../../../../test/helpers/uuid";
 import { testSocketSession } from "../../../../../test/helpers/coordinator";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "bun:test";
 
 import { VaultAccessError } from "../../../engine";
 import { SyncAccessApplicationError } from "../access/errors";
@@ -13,6 +13,7 @@ function unused(): never {
 
 function testServices(error = new Error("unexpected blob operation")) {
 	return {
+		storageStatus: () => ({ storageUsedBytes: 42, storageLimitBytes: 50 }),
 		repairSyncState: unused,
 		readSyncPause: unused,
 		setSyncPause: unused,
@@ -38,6 +39,12 @@ function testApp(error?: Error) {
 }
 
 describe("coordinator HTTP routes", () => {
+	it("reads current storage directly from the coordinator", async () => {
+		const { app } = testApp();
+		const response = await app.request(`/internal/v1/vaults/${testId("vault")}/storage`);
+		expect(await response.json()).toEqual({ storageUsedBytes: 42, storageLimitBytes: 50 });
+	});
+
 	it.each([true, false])("rejects HTTP socket requests when upgrades are native (upgrade header %s)", async upgrade => {
 		const { app } = testApp();
 		const response = await app.request(`/v1/vaults/${testId("vault-1")}/socket`, {

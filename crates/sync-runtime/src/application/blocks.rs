@@ -1,5 +1,5 @@
-//! One content operation at a time. The caller selects an entry and a
-//! vault key. Neither an upload receipt nor an installation advances a cursor.
+//! Block transfers and retained history for v3 sessions. Neither an upload
+//! receipt nor an installation advances a cursor.
 mod acknowledge;
 mod attempt;
 mod batch;
@@ -22,7 +22,7 @@ pub use pricing::{snapshot_fits, upload_purpose};
 mod queue;
 pub use queue::Page;
 pub(super) mod session;
-pub use session::{Session, Task};
+pub use session::Session;
 pub mod manifest;
 mod upload;
 pub use crate::transport::v3::Remote;
@@ -109,6 +109,8 @@ impl TransferChange {
 
 #[allow(async_fn_in_trait)]
 pub trait Host: Clone + 'static {
+    #[cfg(feature = "test-support")]
+    fn planned_file(&self, _entry: sync_core::EntryId, _command: crate::scheduler::trace::File) {}
     type Error: Clone;
     type Bytes: Bytes + Clone + manifest::DownloadBuffer;
     type Crypto: Crypto<Bytes = Self::Bytes, Error = Self::Error>;
@@ -342,6 +344,23 @@ pub trait Host: Clone + 'static {
     ) -> Result<bool, Self::Error> {
         self.move_checked(path, Some(path), hash, revision).await
     }
+    /// A conflict can have its own protected capture, even at the
+    /// revision used by an earlier rotation. A rollback in progress
+    /// takes priority over either forward operation.
+    async fn restore_conflict_capture(
+        &self,
+        path: &str,
+        hash: &str,
+        revision: Revision,
+        aligned: bool,
+    ) -> Result<bool, Self::Error> {
+        if aligned {
+            self.move_aligned_conflict(path, Some(path), hash, revision)
+                .await
+        } else {
+            self.restore_capture(path, hash, revision).await
+        }
+    }
     /// Only a failure before publication can defer an individual download.
     fn staging_deferral(_error: &Self::Error) -> Option<InstallDeferral> {
         None
@@ -436,6 +455,16 @@ pub struct Blocks<'a, H: Host, T> {
     tables: &'a T,
     rejections: &'a dyn receipt::Rejections<H::Error>,
     coordinator: &'a Coordinator,
+}
+
+#[cfg(feature = "test-support")]
+impl<H: Host, T> Blocks<'_, H, T> {
+    fn planned_row(&self, entry: &str, command: impl Into<crate::scheduler::trace::File>) {
+        if let Ok(id) = entry.parse() {
+            self.host
+                .planned_file(crate::engine::entry_id(id), command.into());
+        }
+    }
 }
 
 impl<S: crate::application::pull::PullStore> Attachment<S> {
@@ -601,9 +630,12 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
         request: impl std::borrow::Borrow<http::Request>,
         body: Option<&H::Bytes>,
     ) -> Result<Reply<H::Bytes>, H::Error> {
+        let request = request.borrow();
+        let _demand =
+            self.transport(body.map_or_else(|| request.download_limit().unwrap_or(0), Bytes::len))?;
         self.stage(
             ResourceStage::Http,
-            self.execute(path, upload, request.borrow(), body),
+            self.execute(path, upload, request, body),
         )
         .await
     }
@@ -630,7 +662,14 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
         let hold = match (self.pipeline.is_some(), body, request.download_limit()) {
             (true, Some(_), _) => Hold::current(),
             (_, Some(bytes), _) => self.grant()?.hold(bytes.len() as u64)?,
-            (_, _, Some(limit)) => self.grant()?.hold(limit as u64)?,
+            (scheduled, _, Some(limit)) => {
+                let bytes = self.grant()?.hold(limit as u64)?;
+                if scheduled {
+                    Hold::retain((bytes, Hold::current()))
+                } else {
+                    bytes
+                }
+            }
             _ => Hold::current(),
         };
         Ok(hold)
@@ -645,6 +684,7 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
         body: Option<&H::Bytes>,
         sending: Hold,
     ) -> Result<Reply<H::Bytes>, H::Error> {
+        let _demand = self.transport(body.map_or(0, Bytes::len))?;
         self.stage(ResourceStage::Http, async {
             let hold = Hold::group(vec![self.http_hold(&request, body)?, sending]);
             self.dispatch_http(vec![path.to_owned()], true, &request, body, hold)
@@ -669,17 +709,21 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
         body: Option<&H::Bytes>,
         hold: Hold,
     ) -> Result<Reply<H::Bytes>, H::Error> {
-        if body.is_some() && self.quota_exceeded() {
-            return Err(H::batch_error("quota_exceeded".into()));
-        }
+        // Recheck on every host admission, including a credential refresh.
+        // A stopped upload must still be able to query its status.
+        let sending = self.batches.as_ref().filter(|_| body.is_some()).cloned();
         let host = self.host.clone();
         let generation = self.generation;
         let budget = self.host.budget();
         let started = (self.pipeline.is_some() && budget.resource_limits().is_some())
             .then(|| self.host.now());
+        let single = paths.len() == 1;
         let reply = request
             .send_held(self.host.http(), body, hold, move || {
                 Self::check_http(&host, generation)?;
+                if let Some(batches) = &sending {
+                    batches.check_quota()?;
+                }
                 let mut session = None;
                 for path in &paths {
                     let current = host.session(path, upload)?;
@@ -690,7 +734,12 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
                 }
                 session.ok_or_else(|| H::invalid("Empty transfer"))
             })
-            .await?;
+            .await
+            .inspect_err(|error| {
+                if upload {
+                    self.observe_upload_error(error);
+                }
+            })?;
         if let Some(started) = started
             && self.check_generation().is_ok()
         {
@@ -699,14 +748,21 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
                 Reply::Ciphertext(data) => data.len(),
                 _ => body.map_or(0, Bytes::len),
             };
-            if bytes > 0 {
-                let finished = self.host.now();
-                budget.http_completed(sync_resources::memory::HttpSample {
+            let finished = self.host.now();
+            if bytes == 0 {
+                budget.control_completed(started, finished);
+            } else {
+                let sample = sync_resources::memory::HttpSample {
                     started,
                     finished,
                     bytes: bytes as u64,
                     note_ms: self.note_queued.map(|queued| finished - queued),
-                });
+                };
+                if single && matches!(reply, Reply::Ciphertext(_)) && sample.note_ms.is_none() {
+                    budget.download_completed(sample);
+                } else {
+                    budget.http_completed(sample);
+                }
             }
         }
         Ok(reply)
@@ -717,12 +773,34 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Blocks<'_, H, T> {
             .await
     }
 
+    /// Commit related entries atomically. The last owner can lose the
+    /// session while the store is publishing the transaction. Leave that
+    /// evidence for the new owner without reporting a stale completion.
+    async fn write_set(&self, writes: Vec<PushWrite>) -> Result<bool, H::Error> {
+        self.check_generation()?;
+        let applied = store::run(self.tables, Op::CommitPush(writes))
+            .await
+            .map_err(Into::into)?;
+        self.check_generation()?;
+        Ok(applied)
+    }
+
     async fn write_block(&self, write: PushWrite) -> Result<(), H::Error> {
         self.check_generation()?;
         if !self.write_journal(write).await? {
             return Err(H::invalid("Block snapshot changed"));
         }
-        Ok(())
+        // The transaction may have committed while the caller lost the
+        // session. Leave its durable evidence for the next owner.
+        self.check_generation()
+    }
+
+    /// A host transition owns the exact encrypted request and its projected
+    /// successor together. Return the successor only after the CAS and
+    /// lifetime check. No second scheduler database is needed for replay.
+    async fn advance(&self, (write, next): (PushWrite, StateRow)) -> Result<StateRow, H::Error> {
+        self.write_block(write).await?;
+        Ok(next)
     }
 }
 

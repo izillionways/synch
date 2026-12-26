@@ -1,5 +1,5 @@
 import { App } from "obsidian";
-import { beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { VaultKeyRequest } from "@synch/sync-client/remote";
 import {
   buttonTexts,
@@ -7,7 +7,10 @@ import {
   getButtonComponents,
   getCreatedElementTexts,
   getCreatedElements,
+  getExtraButtonComponents,
+  getNotices,
   getOpenModals,
+  getSettings,
   getTextComponents,
   resetObsidianMocks,
 } from "../../test-stubs/obsidian";
@@ -30,6 +33,7 @@ function setup(status: "active" | "pending_key" = "active") {
     assertCurrentAccount: vi.fn(),
     list: vi.fn(async () => [item]),
     blockingReason: vi.fn(async (): Promise<string | null> => null),
+    needsMergeWarning: vi.fn(async (): Promise<boolean> => false),
     localRequest: vi.fn(async (): Promise<VaultKeyRequest | null> => null),
     verificationCode: vi.fn(async () => "verified-local-code"),
     request: vi.fn(async () => {}),
@@ -46,6 +50,10 @@ function setup(status: "active" | "pending_key" = "active") {
 }
 
 beforeEach(resetObsidianMocks);
+afterEach(() => {
+  vi.unstubAllGlobals();
+  resetObsidianMocks();
+});
 
 describe("connect vault onboarding", () => {
   it.each(["click", "Enter"])("shows a spinner during %s submission and clears it after failure", async (method) => {
@@ -78,6 +86,7 @@ describe("connect vault onboarding", () => {
     item.organizationName = "";
     const { result } = await selectTeamVault();
     expect(getTextComponents()).toHaveLength(1);
+    expect(getCreatedElementTexts()).not.toContain(t("vault.nonEmptyPersonalWarning"));
     expect(buttonTexts().slice(1)).toEqual([t("vault.allVaults"), t("vault.connect")]);
     getOpenModals().at(-1)?.close();
     await expect(result).resolves.toBe(false);
@@ -102,8 +111,12 @@ describe("connect vault onboarding", () => {
     const { selectTeamVault, flow } = setup();
     const { result } = await selectTeamVault();
     expect(getCreatedElementTexts()).toContain("Team");
-    await getTextComponents().at(-1)?.change("my password");
-    await getTextComponents().at(-1)?.pressKey("Enter");
+    const password = getTextComponents().at(-1)!;
+    await password.change("my password");
+    await getExtraButtonComponents().at(-1)!.click();
+    expect(password.inputEl.type).toBe("text");
+    expect(flow.connect).not.toHaveBeenCalled();
+    await password.pressKey("Enter");
     expect(flow.connect).toHaveBeenCalledWith("vault", "my password", undefined);
     await expect(result).resolves.toBe(true);
   });
@@ -151,6 +164,10 @@ describe("connect vault onboarding", () => {
     const [password, confirm] = getTextComponents().slice(-2);
     await password?.change("my new password");
     await confirm?.change("my new password");
+    await getExtraButtonComponents().at(-1)!.click();
+    expect(password?.inputEl.type).toBe("password");
+    expect(confirm?.inputEl.type).toBe("text");
+    expect(flow.connect).not.toHaveBeenCalled();
     await button(t("vault.saveAndConnect")).click();
     expect(flow.connect).toHaveBeenCalledWith("vault", "my new password", "my new password");
     await expect(result).resolves.toBe(true);
@@ -226,5 +243,52 @@ describe("connect vault onboarding", () => {
     await button(t("sharing.request")).click();
     expect(flow.request).not.toHaveBeenCalled();
     expect(inlineError(t("sharing.accountChanged"))).toBe(true);
+  });
+
+  it("links password inputs to their Setting labels and renders an alert error region", async () => {
+    const { selectTeamVault, flow } = setup("pending_key");
+    flow.localRequest.mockResolvedValue({ status: "approved", expiresAt: Date.now() + 60_000 } as VaultKeyRequest);
+    await selectTeamVault();
+
+    const [passwordInput, confirmInput] = getTextComponents().slice(-2);
+    const settings = getSettings();
+    const passwordSetting = settings.find((s) => s.nameEl.text === t("sharing.setPassword"))!;
+    const confirmSetting = settings.find((s) => s.nameEl.text === t("vault.confirmPassword"))!;
+
+    expect(passwordInput!.inputEl.getAttribute("aria-labelledby")).toBe(passwordSetting.nameEl.id);
+    expect(confirmInput!.inputEl.getAttribute("aria-labelledby")).toBe(confirmSetting.nameEl.id);
+
+    const errorEl = getCreatedElements().find((el) => el.classes.includes("synch-modal-error"))!;
+    expect(errorEl.attributes.role).toBe("alert");
+    expect(errorEl.attributes["aria-atomic"]).toBe("true");
+  });
+
+  it("shows a confirmation notice when copying the verification code succeeds", async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const { selectTeamVault, flow } = setup("pending_key");
+    flow.localRequest.mockResolvedValue({ status: "pending", expiresAt: Date.now() + 60_000 } as VaultKeyRequest);
+    await selectTeamVault();
+
+    await button(t("vault.copyCode")).click();
+
+    expect(writeText).toHaveBeenCalledWith("verified-local-code");
+    expect(getNotices()).toContainEqual({ message: t("vault.codeCopied"), timeout: undefined });
+  });
+
+  it("shows a fallback notice when copying the verification code fails or clipboard is unavailable", async () => {
+    const writeText = vi.fn(async () => { throw new Error("Permission denied"); });
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const { selectTeamVault, flow } = setup("pending_key");
+    flow.localRequest.mockResolvedValue({ status: "pending", expiresAt: Date.now() + 60_000 } as VaultKeyRequest);
+    await selectTeamVault();
+
+    await button(t("vault.copyCode")).click();
+    expect(getNotices()).toContainEqual({ message: t("vault.codeCopyFailed"), timeout: undefined });
+
+    vi.stubGlobal("navigator", {});
+    await button(t("vault.copyCode")).click();
+    expect(getNotices()).toHaveLength(2);
+    expect(getNotices()[1]).toEqual({ message: t("vault.codeCopyFailed"), timeout: undefined });
   });
 });

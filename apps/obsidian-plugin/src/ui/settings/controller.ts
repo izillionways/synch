@@ -32,6 +32,7 @@ export interface SynchSettingsController {
   openBillingManagementPage(): void;
   openUpgradePage(): void;
   getAuthReadiness(): AuthReadiness | { state: "checking" };
+  retryConnection(): Promise<void>;
   ensureAuthDisplayName(): Promise<void>;
   getAuthStatusLabel(): string;
   getSyncState(): SynchSyncState;
@@ -51,13 +52,12 @@ export interface SynchSettingsController {
   syncNow(): Promise<void>;
   getStorageStatus(): SynchStorageStatus | null;
   getStorageDisplayState(): SynchStorageDisplayState;
-  watchStorageStatus(): void;
-  unwatchStorageStatus(): void;
   getRemoteVaultStatusLabel(): string;
   getApiBaseUrl(): string;
   hasAuthenticatedSession(): boolean;
   isDeviceLoginInProgress(): boolean;
   hasConnectedRemoteVault(): boolean;
+  isChangingApiServer(): boolean;
   beginDeviceLogin(): Promise<void>;
   cancelDeviceLogin(): void;
   signOutDevice(): Promise<void>;

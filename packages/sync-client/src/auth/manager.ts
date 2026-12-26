@@ -44,6 +44,7 @@ export interface AuthManagerDeps {
 }
 
 interface DeviceLoginRun {
+  readonly apiBaseUrl: string;
   state: "starting" | "cancelled" | DeviceAuthorizationStart;
 }
 
@@ -152,14 +153,13 @@ export class AuthManager {
       return false;
     }
 
-    const run: DeviceLoginRun = { state: "starting" };
+    const run: DeviceLoginRun = { state: "starting", apiBaseUrl: this.deps.getApiBaseUrl() };
     this.deviceLoginRun = run;
     this.deps.refreshUi();
-    const apiBaseUrl = this.deps.getApiBaseUrl();
 
     try {
       const authorization = await this.authClient.startDeviceAuthorization(
-        apiBaseUrl,
+        run.apiBaseUrl,
       );
       if (!this.isActiveDeviceLoginRun(run)) {
         return true;
@@ -181,7 +181,7 @@ export class AuthManager {
         }
 
         const poll = await this.authClient.pollDeviceAuthorization(
-          apiBaseUrl,
+          run.apiBaseUrl,
           authorization.deviceCode,
         );
 
@@ -238,26 +238,31 @@ export class AuthManager {
     this.deps.refreshUi();
   }
 
-  async signOutDevice(): Promise<void> {
-    if (!this.authSessionToken.trim()) {
-      return;
-    }
+  async signOutDevice(): Promise<"signed_out" | "local_only" | "anonymous" | "clear_failed"> {
+    if (!this.authSessionToken.trim()) return "anonymous";
 
     const apiBaseUrl = this.deps.getApiBaseUrl();
-
+    let revoked = false;
     try {
-      if (this.authSessionToken) {
-        await this.authClient.signOut(
-          apiBaseUrl,
-          this.authSessionToken,
-        );
-      }
-    } finally {
-      await this.clearLocalAuthSession();
-      this.deps.refreshUi();
+      await this.authClient.signOut(apiBaseUrl, this.authSessionToken);
+      revoked = true;
+    } catch {
+      // A failed revocation must still allow local sign-out.
     }
 
+    // Keep the session available for retry until the persisted token is gone.
+    try {
+      await this.deps.sessionTokenStore.clear();
+    } catch {
+      return "clear_failed";
+    }
+    this.authSessionToken = "";
+    this.status = { state: "not_signed_in" };
+    this.deps.refreshUi();
+    if (!revoked) return "local_only";
+
     this.deps.notify({ type: "signed_out" });
+    return "signed_out";
   }
 
   private async completeDeviceLogin(
@@ -269,7 +274,7 @@ export class AuthManager {
     }
 
     const session = await this.authClient.getAuthenticatedUser(
-      this.deps.getApiBaseUrl(),
+      run.apiBaseUrl,
       poll.accessToken,
     );
     if (!session) {
@@ -288,7 +293,8 @@ export class AuthManager {
   }
 
   private isActiveDeviceLoginRun(run: DeviceLoginRun): boolean {
-    return this.deviceLoginRun === run && run.state !== "cancelled";
+    return this.deviceLoginRun === run && run.state !== "cancelled" &&
+      run.apiBaseUrl === this.deps.getApiBaseUrl();
   }
 
   private openDeviceLogin(authorization: DeviceAuthorizationStart): void {
@@ -352,12 +358,6 @@ export class AuthManager {
     this.status = next;
     this.deps.refreshUi();
     return next;
-  }
-
-  private async clearLocalAuthSession(): Promise<void> {
-    this.authSessionToken = "";
-    this.status = { state: "not_signed_in" };
-    await this.deps.sessionTokenStore.clear();
   }
 }
 

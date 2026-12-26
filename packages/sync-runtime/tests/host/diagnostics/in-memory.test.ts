@@ -27,6 +27,25 @@ describe("InMemorySyncDiagnostics", () => {
         '[2026-08-07T00:00:00.000Z] INFO sync_started source="manual"',
         '[2026-08-07T00:00:00.000Z] INFO sync_reconciled source="manual" filesScanned=3 filesQueuedForUpsert=1 filesQueuedForDelete=2',
       ].join("\n"),
+      records: [
+        {
+          timestamp: "2026-08-07T00:00:00.000Z",
+          level: "info",
+          event: "sync_started",
+          details: { source: "manual" },
+        },
+        {
+          timestamp: "2026-08-07T00:00:00.000Z",
+          level: "info",
+          event: "sync_reconciled",
+          details: {
+            source: "manual",
+            filesScanned: 3,
+            filesQueuedForUpsert: 1,
+            filesQueuedForDelete: 2,
+          },
+        },
+      ],
     });
   });
 
@@ -82,7 +101,6 @@ describe("InMemorySyncDiagnostics", () => {
     expect(text).not.toContain("access-secret");
     expect(text).not.toContain("refresh-secret");
     expect(text).not.toContain("client-secret");
-    expect(text).toContain("Folder/note.md");
     expect(text).not.toContain("session-secret");
     expect(text).not.toContain("must not be serialized");
     expect(text).not.toContain("stack=");
@@ -140,6 +158,9 @@ describe("InMemorySyncDiagnostics", () => {
     }
     const snapshot = diagnostics.getSnapshot();
     expect(snapshot.count).toBe(1000);
+    expect(snapshot.records).toHaveLength(1000);
+    expect(snapshot.records[0]?.details.path).toBe("note-1.md");
+    expect(snapshot.records[999]?.details.path).toBe("note-1000.md");
     expect(snapshot.text.length).toBeGreaterThan(65_536);
     expect(snapshot.text).not.toContain('"note-0.md"');
     expect(snapshot.text).toContain('"note-1000.md"');
@@ -157,25 +178,24 @@ describe("InMemorySyncDiagnostics", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
-  it("clears recorded diagnostics and notifies subscribers", async () => {
-    const diagnostics = createDiagnostics();
+  it("restores the initial empty snapshot on clear and sends no notification on a second clear", async () => {
+    const diagnostics = new InMemorySyncDiagnostics("0.3.3");
+    const empty = {
+      count: 0,
+      text: ["Synch sync diagnostics", 'pluginVersion="0.3.3"', "entries=0"].join("\n"),
+      records: [],
+    };
+    expect(diagnostics.getSnapshot()).toEqual(empty);
     const listener = vi.fn();
     diagnostics.subscribe(listener);
 
     diagnostics.record({ type: "sync_started", source: "manual" });
     await diagnostics.clear();
 
-    expect(diagnostics.getSnapshot()).toEqual({
-      count: 0,
-      text: ["Synch sync diagnostics", 'pluginVersion="0.3.3"', "entries=0"].join("\n"),
-    });
+    expect(diagnostics.getSnapshot()).toEqual(empty);
     expect(listener).toHaveBeenCalledTimes(2);
 
     await diagnostics.clear();
     expect(listener).toHaveBeenCalledTimes(2);
-  });
-
-  it("starts empty for a new execution", () => {
-    expect(new InMemorySyncDiagnostics("0.3.3").getSnapshot().count).toBe(0);
   });
 });

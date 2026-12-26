@@ -261,6 +261,83 @@ impl Remote {
         Ok(frame)
     }
 
+    // Read leases and interrupted transfer status use the same member
+    // pages, with different cursor scopes. A transfer can be interrupted
+    // before the first declaration, or after any child has become live.
+    fn member_page(
+        &self,
+        root: &str,
+        parent: &str,
+        after: Option<&str>,
+        transfer: Option<&str>,
+    ) -> Result<serde_json::Map<String, Value>> {
+        let scope = transfer.unwrap_or(root);
+        if parent != root
+            && !self.members.get(root).is_some_and(|children| {
+                children.iter().any(|child| {
+                    child["blobId"] == parent
+                        && child["kind"] == "page"
+                        && (transfer.is_none() || child["intent"] == "new")
+                })
+            })
+        {
+            return Err("Invalid manifest parent".into());
+        }
+        let records = match self.members.get(parent) {
+            Some(records) => records.as_slice(),
+            None if transfer.is_some() => &[],
+            None => return Err("Unknown manifest".into()),
+        };
+        let next_batch = records.len().div_ceil(256);
+        // Only upload status accepts the last declared batch as a cursor.
+        // That probe yields an empty page while declarations are in flight.
+        let cursor_limit = if transfer.is_some() {
+            next_batch
+        } else {
+            next_batch.saturating_sub(1)
+        };
+        let start = match after {
+            None => 0,
+            Some(cursor) => {
+                let batch = cursor
+                    .rsplit('.')
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or("Invalid member cursor")?;
+                if cursor != format!("{scope}.{parent}.{batch}") || batch >= cursor_limit {
+                    return Err("Invalid member cursor".into());
+                }
+                (batch + 1) * 256
+            }
+        };
+        let mut page = serde_json::Map::new();
+        page.insert("parentId".into(), json!(parent));
+        if transfer.is_some() {
+            page.insert("nextBatch".into(), json!(next_batch));
+        }
+        let next =
+            (records.len() > start + 256).then(|| format!("{scope}.{parent}.{}", start / 256));
+        page.insert("after".into(), json!(next));
+        let mut children = Vec::new();
+        for item in records.iter().skip(start).take(256) {
+            let id = item["blobId"].as_str().ok_or("Missing child ID")?;
+            if transfer.is_some() {
+                let mut child = item.clone();
+                child["state"] = if self.objects.contains_key(id) {
+                    json!("live")
+                } else {
+                    json!("missing")
+                };
+                children.push(child);
+            } else {
+                children
+                    .push(json!({"blobId":id,"kind":item["kind"],"sizeBytes":item["sizeBytes"]}));
+            }
+        }
+        page.insert("children".into(), Value::Array(children));
+        Ok(page)
+    }
+
     fn route(&mut self, req: &http::Request, body: Option<&Vec<u8>>) -> Result<Reply<Vec<u8>>> {
         let path = req
             .path()
@@ -370,24 +447,30 @@ impl Remote {
                 self.transfers.remove(*transfer);
                 return Ok(Reply::Empty);
             }
-            ("GET", ["transfers", transfer]) => self
-                .transfers
-                .get(*transfer)
-                .ok_or_else(|| Error::Http("upload_not_found".into()))?
-                .clone(),
+            ("GET", ["transfers", transfer]) => {
+                let mut status = self
+                    .transfers
+                    .get(*transfer)
+                    .ok_or_else(|| Error::Http("upload_not_found".into()))?
+                    .clone();
+                if status["root"]["kind"] == "manifest" {
+                    let root = status["root"]["blobId"].as_str().ok_or("Missing root")?;
+                    let parent = params.get("parentId").copied().unwrap_or(root);
+                    let members = self.member_page(
+                        root,
+                        parent,
+                        params.get("after").copied(),
+                        Some(transfer),
+                    )?;
+                    status.as_object_mut().unwrap().extend(members);
+                }
+                status
+            }
             ("PUT", ["roots", _, "reads", _]) => json!({}),
             ("DELETE", ["roots", _, "reads", _]) => return Ok(Reply::Empty),
             ("GET", ["roots", root, "members"]) => {
                 let parent = params.get("parentId").copied().unwrap_or(root);
-                let records = self.members.get(parent).ok_or("Unknown manifest")?;
-                let batch = params.get("after").map_or(0, |v| {
-                    v.rsplit('.').next().unwrap().parse::<usize>().unwrap() + 1
-                });
-                let after =
-                    (records.len() > (batch + 1) * 256).then(|| format!("{root}.{parent}.{batch}"));
-                let children: Vec<_> = records.iter().skip(batch*256).take(256)
-                    .map(|item| json!({"blobId":item["blobId"],"kind":item["kind"],"sizeBytes":item["sizeBytes"]})).collect();
-                json!({"parentId":parent,"children":children,"after":after})
+                Value::Object(self.member_page(root, parent, params.get("after").copied(), None)?)
             }
             _ => return Err(format!("Unsupported {} endpoint", req.method()).into()),
         };
@@ -397,6 +480,45 @@ impl Remote {
 
 fn sealed(transfer: &str, root: &str, size: usize) -> Value {
     json!({"transferId":transfer,"phase":"sealed","root":{"kind":"block","blobId":root,"sizeBytes":size,"state":"live"}})
+}
+
+#[cfg(feature = "correctness")]
+fn record_commit(
+    op: &crate::replay::events::Operation,
+    server_cursor: u64,
+    mutations: usize,
+    reply: &Value,
+) {
+    use crate::replay::events::Receipt;
+    // The sender may be replaying a receipt below the current server head.
+    // Record the original acknowledgement and whether peers are notified.
+    op.commit(
+        server_cursor,
+        reply["cursor"].as_u64(),
+        reply["broadcastCursor"].as_u64(),
+        mutations,
+    );
+    for item in reply["results"].as_array().into_iter().flatten() {
+        let receipt = match item["status"].as_str() {
+            Some("accepted") => match (item["revision"].as_u64(), item["cursor"].as_u64()) {
+                (Some(revision), Some(cursor)) => Receipt::Accepted { revision, cursor },
+                _ => Receipt::Invalid,
+            },
+            Some("rejected") if item["code"] == "stale_revision" => Receipt::Stale,
+            Some("rejected") => Receipt::Rejected,
+            _ => Receipt::Invalid,
+        };
+        op.receipt(receipt);
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(
+    mut span: crate::trace::Span<'_>,
+    reply: Value,
+) -> Result<T> {
+    let decoded = span.check(serde_json::from_value(reply).map_err(|e| e.to_string().into()));
+    span.complete(0);
+    decoded
 }
 
 impl Device {
@@ -480,57 +602,59 @@ impl Device {
     }
 
     pub async fn list_page(&self, request: &pull::Request) -> Result<Page> {
-        let span = self.clock.span(Kind::Page);
+        let mut span = self.clock.span(Kind::Page);
         self.stats().borrow_mut().page_requests += 1;
-        self.clock.boundary(crate::Fault::NetworkError).await?;
+        span.check(self.clock.boundary(crate::Fault::NetworkError).await)?;
         let page = if self.clock.modeled_server() {
             self.clock.request(json_size(request), 0).await;
             self.clock.process(false).await;
-            let page = self.page_reply(request)?;
+            let page = span.check(self.page_reply(request))?;
             self.clock
                 .wait(Lane::Download, json_size(&page) as f64)
                 .await;
             page
         } else {
             // Preserve the explorer's original snapshot point and ordering.
-            let page = self.page_reply(request)?;
+            let page = span.check(self.page_reply(request))?;
             self.clock
                 .request(json_size(request), json_size(&page))
                 .await;
             page
         };
-        span.complete(0);
-        serde_json::from_value(page).map_err(|e| e.to_string().into())
+        decode(span, page)
     }
 
     pub async fn commit_items(&self, items: &[V3Mutation<'_>]) -> Result<BatchReply> {
         #[cfg(feature = "correctness")]
         self.clock.1.pause(crate::control::Boundary::Commit).await;
-        let span = self.clock.span(Kind::Commit);
+        let mut span = self.clock.span(Kind::Commit);
         self.stats().borrow_mut().commit_attempts += 1;
-        let messages = serde_json::to_value(items).map_err(|e| e.to_string())?;
+        let messages = span.check(serde_json::to_value(items).map_err(|e| e.to_string().into()))?;
         self.clock.request(json_size(&messages), 0).await;
-        self.clock.boundary(crate::Fault::NetworkError).await?;
+        span.check(self.clock.boundary(crate::Fault::NetworkError).await)?;
         let note = messages
             .as_array()
             .unwrap()
             .iter()
             .any(|item| self.store.note(item["entryId"].as_str().unwrap()));
         self.clock.process(true).await;
-        let result = self.commit_reply(&messages)?;
-        self.clock.boundary(crate::Fault::AfterCommit).await?;
+        let result = span.check(self.commit_reply(&messages))?;
+        #[cfg(feature = "correctness")]
+        if let Some(op) = &span.operation {
+            record_commit(op, self.remote.borrow().cursor, items.len(), &result);
+        }
+        span.check(self.clock.boundary(crate::Fault::AfterCommit).await)?;
         self.clock
             .wait(Lane::Download, json_size(&result) as f64)
             .await;
         let mut stats = self.stats().borrow_mut();
-        span.complete(0);
         stats.commits.push(items.len());
         if note {
             stats
                 .first_note_commit_ack_ms
                 .get_or_insert(self.clock.elapsed());
         }
-        serde_json::from_value(result).map_err(|e| e.to_string().into())
+        decode(span, result)
     }
 }
 
@@ -565,8 +689,8 @@ impl http::Host for Device {
                 Kind::Control
             }
         };
-        let span = self.clock.span(kind);
-        let _request_buffer = self.clock.buffer(body.map_or(0, Vec::len))?;
+        let mut span = self.clock.span(kind);
+        let _request_buffer = span.check(self.clock.buffer(body.map_or(0, Vec::len)))?;
         #[cfg(feature = "correctness")]
         if body.is_some() {
             self.clock.1.pause(crate::control::Boundary::Upload).await;
@@ -582,9 +706,13 @@ impl http::Host for Device {
         } else {
             self.clock.request(upload, 0).await;
         }
-        self.clock.boundary(crate::Fault::NetworkError).await?;
+        span.check(self.clock.boundary(crate::Fault::NetworkError).await)?;
         self.clock.process(kind != Kind::Control).await;
-        let (status, reply) = self.transfer_reply(request, body)?;
+        let (status, reply) = span.check(self.transfer_reply(request, body))?;
+        #[cfg(feature = "correctness")]
+        if let Some(op) = &span.operation {
+            op.reply(status);
+        }
         #[cfg(feature = "correctness")]
         if matches!(reply, Reply::Ciphertext(_)) {
             self.clock.1.pause(crate::control::Boundary::Download).await;
@@ -599,7 +727,7 @@ impl http::Host for Device {
             Reply::Json(value) => json_size(value),
         };
         let _response_buffer = if matches!(reply, Reply::Ciphertext(_)) {
-            self.clock.buffer(size)?
+            span.check(self.clock.buffer(size))?
         } else {
             None
         };
@@ -653,6 +781,72 @@ fn stale(reply: &Value) -> usize {
         .count()
 }
 
+#[cfg(test)]
+#[test]
+fn member_status_pages_keep_transfer_and_lease_cursors_separate() -> Result<()> {
+    let mut remote = Remote::default();
+    remote.members.insert(
+        "root".into(),
+        (0..257)
+            .map(|i| json!({"blobId":i.to_string(),"kind":"block","sizeBytes":10}))
+            .collect(),
+    );
+    remote.objects.insert("256".into(), vec![0; 10]);
+    let transfer = Some("upload");
+    let first = remote.member_page("root", "root", None, transfer)?;
+    assert_eq!(first["nextBatch"], 2);
+    assert_eq!(first["after"], "upload.root.0");
+    assert_eq!(first["children"][0]["state"], "missing");
+    assert_eq!(first["children"].as_array().unwrap().len(), 256);
+    let last = remote.member_page("root", "root", Some("upload.root.0"), transfer)?;
+    assert_eq!(last["children"][0]["state"], "live");
+    assert!(last["after"].is_null());
+    assert!(
+        remote
+            .member_page("root", "root", Some("upload.root.0"), None)
+            .is_err()
+    );
+    let leased = remote.member_page("root", "root", Some("root.root.0"), None)?;
+    assert!(leased["children"][0].get("state").is_none());
+    remote.members.get_mut("root").unwrap().pop();
+    let tail = remote.member_page("root", "root", Some("upload.root.0"), transfer)?;
+    assert_eq!(tail["nextBatch"], 1);
+    assert_eq!(tail["children"], json!([]));
+    assert!(tail["after"].is_null());
+    assert!(
+        remote
+            .member_page("root", "root", Some("root.root.0"), None)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn upload_status_permits_only_the_root_and_its_own_declared_pages() -> Result<()> {
+    let mut remote = Remote::default();
+    let transfer = Some("upload");
+    let empty = remote.member_page("root", "root", None, transfer)?;
+    assert_eq!(empty["nextBatch"], 0);
+    assert!(
+        remote
+            .member_page("root", "root", Some("upload.root.0"), transfer)
+            .is_err()
+    );
+    remote.members.insert(
+        "root".into(),
+        vec![
+            json!({"blobId":"new", "kind":"page","intent":"new"}),
+            json!({"blobId":"old", "kind":"page","intent":"reuse"}),
+        ],
+    );
+    for id in ["unknown", "old"] {
+        assert!(remote.member_page("root", id, None, transfer).is_err());
+    }
+    let page = remote.member_page("root", "new", None, transfer)?;
+    assert_eq!(page["children"], json!([]));
+    Ok(())
+}
+
 #[cfg(all(test, feature = "correctness"))]
 #[test]
 fn acknowledgements_and_broadcasts_have_independent_cursors() -> Result<()> {
@@ -681,4 +875,56 @@ fn remote_selection_is_explicit_and_feature_checked() {
         cfg!(feature = "api")
     );
     assert!(from_str::<RemoteKind>(r#""cloudflare""#).is_err());
+}
+
+#[cfg(all(test, feature = "correctness"))]
+#[test]
+fn replayed_acknowledgements_are_distinct_from_the_latest_head_and_broadcast() {
+    use crate::{
+        clock::Clock,
+        replay::events::{Event, Problem, Receipt, Recording, Status},
+    };
+    let clock = Clock::new(&Default::default());
+    let log = Recording::default();
+    clock.record_execution(log.clone(), 2);
+    for broadcast in [None, Some(3)] {
+        let span = clock.span(Kind::Commit);
+        let reply = json!({"cursor":3, "broadcastCursor":broadcast, "results":[
+            {"status":"accepted","cursor":3,"revision":1},
+            {"status":"rejected","code":"stale_revision"}
+        ]});
+        record_commit(span.operation.as_ref().unwrap(), 4, 2, &reply);
+        span.complete(0);
+    }
+    // A complete transport can still supply an invalid application response.
+    assert!(decode::<Page>(clock.span(Kind::Page), json!({"invalid":true})).is_err());
+    let events = log.take();
+    let mut commits = 0;
+    for event in &events {
+        if let Event::Commit {
+            operation,
+            server_cursor,
+            acknowledged,
+            broadcast,
+            mutations,
+        } = *event
+        {
+            assert_eq!((server_cursor, acknowledged, mutations), (4, Some(3), 2));
+            assert_eq!(broadcast, [None, Some(3)][commits]);
+            assert!(events.contains(&Event::Receipt(
+                operation,
+                Receipt::Accepted {
+                    revision: 1,
+                    cursor: 3
+                }
+            )));
+            assert!(events.contains(&Event::Receipt(operation, Receipt::Stale)));
+            commits += 1;
+        }
+    }
+    assert_eq!(commits, 2);
+    assert!(matches!(
+        events.last(),
+        Some(Event::Finished(_, Status::Failed(Problem::Other)))
+    ));
 }

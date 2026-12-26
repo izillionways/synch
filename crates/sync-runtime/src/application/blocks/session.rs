@@ -1,22 +1,11 @@
-//! Single operations and scheduled drains share block hosts. Only the queue
+//! History, settings and scheduled drains share block hosts. Only the queue
 //! selects pages and advances the durable cursor.
-use super::{Host, Id, KeyVersion, Remote, SyncProtocol};
+use super::{Host, Id, Remote, SyncProtocol};
 use crate::{
     application::LegacyTransfers,
     operations::{FileOperation, LocalHost, Runtime},
     scheduler::connection::Socket,
 };
-use sync_content::v3::FileDigest;
-
-pub enum Task<'a> {
-    Push {
-        entry: Id,
-        path: &'a str,
-        base: u64,
-        expected: FileDigest,
-    },
-    Install(&'a Remote),
-}
 
 #[allow(async_fn_in_trait)]
 pub trait Session: LegacyTransfers<Store: crate::application::pull::PullStore> {
@@ -208,40 +197,6 @@ pub trait Session: LegacyTransfers<Store: crate::application::pull::PullStore> {
             .guarded(Box::pin(blocks.preview(remote, consume)))
             .await
     }
-
-    async fn sync_block(
-        &self,
-        version: KeyVersion,
-        task: Task<'_>,
-    ) -> Result<Option<u64>, Self::Error> {
-        if version != crate::VAULT_KEY_VERSION {
-            return Err(Self::invalid("Vault key version unavailable"));
-        }
-        let engine = self.runtime();
-        let socket = engine
-            .links
-            .session()
-            .ok_or_else(|| Self::invalid("No connected session"))?;
-        socket.require_protocol(SyncProtocol::V3)?;
-        let attachment = engine.attachment()?;
-        let files = self.files();
-        let policy = attachment.file_operation(&files, "block transfer")?;
-        files.replay_files(&attachment).await?;
-        policy.check("block transfer")?;
-        let (vault, host) = self
-            .open_block(socket, policy, matches!(task, Task::Push { .. }))
-            .await?;
-        let blocks = attachment.blocks(host, vault);
-        match task {
-            Task::Push {
-                entry,
-                path,
-                base,
-                expected,
-            } => blocks.push(entry, path, base, expected).await.map(Some),
-            Task::Install(remote) => blocks.install(remote).await.map(|()| None),
-        }
-    }
 }
 
 impl<H: crate::operations::FileHost> FileOperation<H> {
@@ -271,18 +226,15 @@ impl<H: crate::operations::FileHost> FileOperation<H> {
 use super::queue::Queue;
 use crate::SessionStore;
 use crate::{
+    application::protocol::Work,
     operations::{Attachment, PullMode},
     push::adapter::Policy,
     scheduler::PushResult,
 };
 
 pub(in crate::application) enum Drain {
-    Pull(PullMode),
+    Transfer(Work),
     Replica(crate::operations::FileVersion),
-    Push {
-        generation: u64,
-        priority: Vec<String>,
-    },
 }
 
 // Both directions use the original attachment, including across scan, replay,
@@ -296,7 +248,7 @@ pub(in crate::application) async fn drain<R: Session + ?Sized>(
 ) -> Result<PushResult, R::Error> {
     let engine = run.runtime();
     let files = run.files();
-    let upload = matches!(work, Drain::Push { .. });
+    let upload = matches!(work, Drain::Transfer(Work::Push { .. }));
     let phase = if upload { "push" } else { "pull" };
     socket.require_protocol(SyncProtocol::V3)?;
     let policy = if let Drain::Replica(version) = work {
@@ -326,13 +278,14 @@ pub(in crate::application) async fn drain<R: Session + ?Sized>(
         .await?;
     check()?;
     // Keep every collector scoped to the negotiated socket and this drain.
-    let scheduled = matches!(work, Drain::Push { .. } | Drain::Pull(PullMode::Scheduled));
+    let scheduled = upload || matches!(work, Drain::Transfer(Work::Pull(PullMode::Scheduled)));
+    let read_only = matches!(work, Drain::Replica(_));
     let mut blocks = bound.blocks(host, vault);
-    if scheduled || matches!(work, Drain::Replica(_)) {
+    if scheduled || read_only {
         blocks.batches = Some(Default::default());
     }
     let queue = Queue {
-        read_only: matches!(work, Drain::Replica(_)),
+        read_only,
         schedule: scheduled.then_some(&engine.core.scheduler.schedule),
         events: engine.event_gate(),
         blocks,
@@ -347,16 +300,18 @@ pub(in crate::application) async fn drain<R: Session + ?Sized>(
             .map(drop)
     };
     match work {
-        Drain::Push {
+        Drain::Transfer(Work::Push {
             generation,
             priority,
-        } => {
+        }) => {
             return queue
                 .push_with_scan(priority, || policy.should_yield(generation), scan)
                 .await;
         }
-        Drain::Pull(PullMode::Recover(ids)) => queue.pull_with_scan(Some(ids), scan).await?,
-        Drain::Pull(PullMode::Scheduled) => {
+        Drain::Transfer(Work::Pull(PullMode::Recover(ids))) => {
+            queue.pull_with_scan(Some(ids), scan).await?
+        }
+        Drain::Transfer(Work::Pull(PullMode::Scheduled)) => {
             queue.pull_with_scan(None, scan).await?;
             check()?;
             if !engine.core.scheduler.schedule.borrow().pull_paused()
@@ -373,7 +328,9 @@ pub(in crate::application) async fn drain<R: Session + ?Sized>(
         }
         // History already holds the local queue ticket, and a replica
         // cannot authorize local edits. Leave receipt scans for normal sync.
-        Drain::Pull(PullMode::History) | Drain::Replica(_) => queue.pull_without_scan(None).await?,
+        Drain::Transfer(Work::Pull(PullMode::History)) | Drain::Replica(_) => {
+            queue.pull_without_scan(None).await?
+        }
     }
     Ok(PushResult::default())
 }

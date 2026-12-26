@@ -7,11 +7,13 @@ import {
   Setting,
   buttonTexts,
   findButton,
+  findLatestButton,
   getButtonComponents,
   getNotices,
   getProgressBarComponents,
   getSettingDescriptions,
   getSettingNames,
+  getSettings,
   getTextComponents,
   getToggleComponents,
   resetObsidianMocks,
@@ -32,40 +34,197 @@ describe("SynchSettingTab", () => {
     });
     openSettingsTab({ isDeviceLoginInProgress: () => isDeviceLoginInProgress, cancelDeviceLogin });
 
-    expect(buttonTexts()).toEqual([t("auth.openSignInAgain"), t("cancel")]);
+    expect(buttonTexts()).toEqual([
+      t("auth.openSignInAgain"),
+      t("cancel"),
+      t("diagnostics.open"),
+    ]);
 
     await getButtonComponents()[1]?.click();
 
     expect(cancelDeviceLogin).toHaveBeenCalledTimes(1);
-    expect(getButtonComponents().at(-1)?.text).toBe(t("auth.signInOnThisDevice"));
+    expect(findButton(t("auth.signInOnThisDevice"))).toBeTruthy();
   });
 
-  it("shows the idle sign-in action above server settings when signed out", () => {
+  it("disables sign-in during server saves without resetting the entered address", async () => {
+    let saving = false;
+    const tab = openSettingsTab({
+      getApiBaseUrl: () => "https://old.example.com",
+      isChangingApiServer: () => saving,
+    });
+    const signIn = findButton(t("auth.signInOnThisDevice"));
+    await getTextComponents()[0]?.change("https://new.example.com");
+    saving = true;
+    tab.handleUiEvent({ type: "server-save-state-changed" });
+    expect(signIn?.disabled).toBe(true);
+    expect(getNotices()).toEqual([]);
+    saving = false;
+    tab.handleUiEvent({ type: "server-save-state-changed" });
+    expect(signIn?.disabled).toBe(false);
+    expect(getTextComponents().at(-1)?.value).toBe("https://new.example.com");
+
+    saving = true;
+    tab.refresh();
+    expect(findLatestButton(t("auth.signInOnThisDevice"))?.disabled).toBe(true);
+    saving = false;
+    tab.handleUiEvent({ type: "server-save-state-changed" });
+    expect(findLatestButton(t("auth.signInOnThisDevice"))?.disabled).toBe(false);
+  });
+
+  it("shows the idle sign-in action above server settings and persistent diagnostics when signed out", () => {
     openSettingsTab({ hasAuthenticatedSession: () => false, isDeviceLoginInProgress: () => false });
 
-    expect(getSettingNames().slice(0, 4)).toEqual([
+    expect(getSettingNames()).toEqual([
       t("account"),
       t("authentication"),
       t("server.heading"),
       t("server.mode"),
+      t("diagnostics.groupHeading"),
+      t("diagnostics.header"),
     ]);
-    expect(buttonTexts()).toEqual([t("auth.signInOnThisDevice")]);
+    expect(buttonTexts()).toEqual([
+      t("auth.signInOnThisDevice"),
+      t("diagnostics.open"),
+    ]);
     expect(getButtonComponents()[0]?.disabled).toBe(false);
     expect(getToggleComponents()[0]?.value).toBe(false);
     expect(getProgressBarComponents()).toEqual([]);
   });
 
-  it("only asks for network connection when stored sign-in needs online verification", () => {
-    openSettingsTab({
-      getAuthReadiness: () => ({ state: "pending_network", token: "stored-token" }),
-      getAuthStatusLabel: () => t("network.requiredDesc"),
-      hasAuthenticatedSession: () => false,
+  it("shows offline retry, server recovery, and diagnostics when stored sign-in needs online verification", async () => {
+    const retryDeferred = Promise.withResolvers<void>();
+    let readiness: { state: "pending_network"; token: string } | { state: "verified"; token: string } = {
+      state: "pending_network",
+      token: "stored-token",
+    };
+    const retryConnection = vi.fn(async () => {
+      await retryDeferred.promise;
+      readiness = { state: "verified", token: "stored-token" };
     });
 
-    expect(getSettingNames()).toEqual([t("network.required")]);
+    openSettingsTab({
+      getAuthReadiness: () => readiness,
+      getAuthStatusLabel: () => t("network.requiredDesc"),
+      hasAuthenticatedSession: () => readiness.state === "verified",
+      retryConnection,
+    });
+
+    expect(getSettingNames()).toEqual([
+      t("network.required"),
+      t("account"),
+      t("diagnostics.groupHeading"),
+      t("diagnostics.header"),
+    ]);
     expect(getSettingDescriptions()).toContain(t("network.requiredDesc"));
-    expect(getButtonComponents()).toEqual([]);
-    expect(getTextComponents()).toEqual([]);
+    expect(buttonTexts()).toEqual([
+      t("plugin.retryServer"),
+      t("auth.signOut"),
+      t("diagnostics.open"),
+    ]);
+
+    const retryButton = findButton(t("plugin.retryServer"));
+    expect(retryButton?.disabled).toBe(false);
+
+    const firstClick = retryButton?.click();
+    expect(retryConnection).toHaveBeenCalledTimes(1);
+    expect(retryButton?.disabled).toBe(true);
+    expect(retryButton?.text).toBe(t("network.checking"));
+
+    // Duplicate click while check is running is ignored.
+    await retryButton?.click();
+    expect(retryConnection).toHaveBeenCalledTimes(1);
+
+    const beforeRefreshCount = getSettingNames().length;
+    retryDeferred.resolve();
+    await firstClick;
+
+    const refreshedNames = getSettingNames().slice(beforeRefreshCount);
+    expect(refreshedNames).not.toContain(t("network.required"));
+    expect(refreshedNames).toContain(t("sync.label"));
+  });
+
+  it("lets self-hosted users in pending_network view their server URL, sign out locally, and unlock server URL controls", async () => {
+    let readiness: { state: "pending_network"; token: string } | { state: "anonymous" } = {
+      state: "pending_network",
+      token: "stored-token",
+    };
+    let hasConnectedRemoteVault = true;
+    const signOutDevice = vi.fn(async () => {
+      readiness = { state: "anonymous" };
+      hasConnectedRemoteVault = false;
+    });
+    const updateApiBaseUrl = vi.fn(async () => {});
+
+    openSettingsTab({
+      getAuthReadiness: () => readiness,
+      getApiBaseUrl: () => "https://sync.example.com",
+      hasAuthenticatedSession: () => false,
+      hasConnectedRemoteVault: () => hasConnectedRemoteVault,
+      signOutDevice,
+      updateApiBaseUrl,
+    });
+
+    expect(getSettingNames()).toEqual([
+      t("network.required"),
+      t("server.heading"),
+      t("server.current"),
+      t("server.mode"),
+      t("server.url"),
+      t("diagnostics.groupHeading"),
+      t("diagnostics.header"),
+    ]);
+    expect(getSettingDescriptions()).toContain(
+      t("network.unreachableDesc", { url: "https://sync.example.com" }),
+    );
+    expect(getSettingDescriptions()).toContain(
+      t("server.currentSignedInDesc", { url: "https://sync.example.com" }),
+    );
+    expect(getToggleComponents()[0]?.value).toBe(true);
+    expect(getToggleComponents()[0]?.disabled).toBe(true);
+    expect(getTextComponents()[0]?.value).toBe("https://sync.example.com");
+    expect(getTextComponents()[0]?.disabled).toBe(true);
+    expect(findButton(t("save"))?.disabled).toBe(true);
+
+    const beforeSignOutCount = getSettingNames().length;
+    const signOut = findButton(t("auth.signOut"));
+    expect(signOut?.destructive).toBe(true);
+    const cancelled = signOut?.click();
+    await findLatestButton(t("cancel"))?.click();
+    await cancelled;
+    expect(signOutDevice).not.toHaveBeenCalled();
+    expect(signOut?.disabled).toBe(false);
+
+    const confirmed = signOut?.click();
+    expect(signOutDevice).not.toHaveBeenCalled();
+    await findLatestButton(t("auth.signOut"))?.click();
+    await confirmed;
+
+    expect(signOutDevice).toHaveBeenCalledTimes(1);
+    const afterSignOutNames = getSettingNames().slice(beforeSignOutCount);
+    expect(afterSignOutNames).not.toContain(t("network.required"));
+    expect(afterSignOutNames).toContain(t("account"));
+    expect(afterSignOutNames).toContain(t("server.url"));
+    expect(getToggleComponents().at(-1)?.disabled).toBe(false);
+    const unlockedUrlInput = getTextComponents().at(-1);
+    expect(unlockedUrlInput?.disabled).toBe(false);
+    const unlockedSaveButton = getButtonComponents()
+      .filter((button) => button.text === t("save"))
+      .at(-1);
+    expect(unlockedSaveButton?.disabled).toBe(false);
+
+    await unlockedUrlInput?.change("https://new.sync.example.com");
+    await unlockedSaveButton?.click();
+    expect(updateApiBaseUrl).toHaveBeenCalledWith("https://new.sync.example.com");
+  });
+
+  it("shows sync diagnostics when signed in without a connected remote vault", () => {
+    openSettingsTab({
+      hasAuthenticatedSession: () => true,
+      hasConnectedRemoteVault: () => false,
+    });
+
+    expect(getSettingNames()).toContain(t("diagnostics.header"));
+    expect(buttonTexts()).toContain(t("diagnostics.open"));
   });
 
   it("shows a first-row update notice that opens Community plugins when an update is available", async () => {
@@ -214,8 +373,11 @@ describe("SynchSettingTab", () => {
 
     expect(getToggleComponents()[0]?.value).toBe(true);
     const apiBaseUrlInput = getTextComponents()[0];
+    const serverUrlSetting = getSettings().find((s) => s.nameEl.text === t("server.url"))!;
     expect(apiBaseUrlInput?.value).toBe("https://api.synch.test");
     expect(apiBaseUrlInput?.disabled).toBe(false);
+    expect(apiBaseUrlInput?.inputEl.getAttribute("aria-labelledby")).toBe(serverUrlSetting.nameEl.id);
+    expect(apiBaseUrlInput?.inputEl.getAttribute("aria-describedby")).toBe(serverUrlSetting.descEl.id);
 
     const saveButton = getButtonComponents()[1];
     expect(saveButton?.text).toBe(t("save"));
@@ -295,6 +457,9 @@ describe("SynchSettingTab", () => {
   });
 
   it("loads the self-hosted version once per open tab and reloads it on reopen", async () => {
+    const server = t("server.currentSignedInDesc", { url: "https://custom.test/api/" });
+    const loadedDesc = `${server} · 2026.12.13.1`;
+    const unknownDesc = `${server} · ${t("server.versionUnknown")}`;
     const health = { ok: true, service: "synch-api" };
     const request = vi.fn()
       .mockResolvedValueOnce({ status: 200, json: { ...health, version: "2026.12.13.1" } })
@@ -305,8 +470,8 @@ describe("SynchSettingTab", () => {
     const offline = Promise.withResolvers<void>();
     const setDesc = Setting.prototype.setDesc;
     const spy = vi.spyOn(Setting.prototype, "setDesc").mockImplementation(function (this: Setting, value) {
-      if (value === "2026.12.13.1") loaded.resolve();
-      if (value === t("server.versionUnknown")) offline.resolve();
+      if (value === loadedDesc) loaded.resolve();
+      if (value === unknownDesc) offline.resolve();
       return setDesc.call(this, value);
     });
     onTestFinished(() => { spy.mockRestore(); });
@@ -314,9 +479,10 @@ describe("SynchSettingTab", () => {
     tab.getSettingDefinitions();
     expect(request).not.toHaveBeenCalled();
     tab.open();
-    expect(getSettingNames()).toContain(t("server.version"));
+    expect(getSettingNames()).toContain(t("server.current"));
+    expect(getSettingNames()).not.toContain(t("server.version"));
     await loaded.promise;
-    expect(getSettingDescriptions()).toContain("2026.12.13.1");
+    expect(getSettingDescriptions()).toContain(loadedDesc);
     expect(request).toHaveBeenCalledWith(expect.objectContaining({ url: "https://custom.test/api/health" }));
     tab.refresh();
     expect(request).toHaveBeenCalledTimes(1);
@@ -325,7 +491,7 @@ describe("SynchSettingTab", () => {
     tab.open();
     expect(request).toHaveBeenCalledTimes(2);
     await offline.promise;
-    expect(getSettingDescriptions()).toContain(t("server.versionUnknown"));
+    expect(getSettingDescriptions()).toContain(unknownDesc);
     tab.hide();
     tab.open();
     expect(request).toHaveBeenCalledTimes(3);
@@ -339,7 +505,7 @@ describe("SynchSettingTab", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it("hides the self-hosted server URL after sign-in", () => {
+  it("shows a read-only current server row instead of editable URL controls after sign-in", () => {
     const updateApiBaseUrl = vi.fn(async () => {});
     openSettingsTab({
       hasAuthenticatedSession: () => true,
@@ -347,15 +513,25 @@ describe("SynchSettingTab", () => {
       updateApiBaseUrl,
     });
 
+    expect(getSettingNames()).toContain(t("server.current"));
+    expect(getSettingDescriptions()).toContain(
+      t("server.currentSignedInDesc", { url: "https://api.synch.test" }),
+    );
     expect(getSettingNames()).not.toContain(t("server.url"));
     expect(getTextComponents()).toEqual([]);
     expect(buttonTexts()).not.toContain(t("save"));
     expect(updateApiBaseUrl).not.toHaveBeenCalled();
   });
 
+  it("hides the read-only current server row for signed-in official cloud users", () => {
+    openConnectedSettingsTab({ getApiBaseUrl: () => "https://api.synch.run" });
+
+    expect(getSettingNames()).not.toContain(t("server.current"));
+  });
+
   it.each([
     ["owner", true, true],
-    ["admin", false, true],
+    ["admin", true, true],
     ["member", false, false],
     [null, false, false],
   ] as const)("limits management settings for organization role %s", (role, subscription, management) => {
@@ -392,6 +568,47 @@ describe("SynchSettingTab", () => {
     expect(getSettingDescriptions()).toContain(t("subscription.checking"));
   });
 
+  it("shows subscription status and upgrade action for signed-in official cloud users without a connected vault", async () => {
+    const ensureSubscriptionStatusCheck = vi.fn(async () => {});
+    const openUpgradePage = vi.fn();
+    openSettingsTab({
+      hasAuthenticatedSession: () => true,
+      hasConnectedRemoteVault: () => false,
+      getOrganizationRole: () => null,
+      ensureSubscriptionStatusCheck,
+      getSubscriptionStatus: () => ({
+        state: "loaded",
+        planId: "free",
+        billingInterval: null,
+        active: false,
+        status: "none",
+        cancelAtPeriodEnd: false,
+        periodEnd: null,
+      }),
+      openUpgradePage,
+    });
+
+    expect(ensureSubscriptionStatusCheck).toHaveBeenCalledTimes(1);
+    expect(getSettingNames()).toContain(t("subscription.label"));
+    expect(getSettingDescriptions()).toContain(t("subscription.freePlan"));
+    await findButton(t("subscription.upgrade"))?.click();
+    expect(openUpgradePage).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides subscription settings for signed-in self-hosted users without a connected vault", () => {
+    const ensureSubscriptionStatusCheck = vi.fn(async () => {});
+    openSettingsTab({
+      hasAuthenticatedSession: () => true,
+      hasConnectedRemoteVault: () => false,
+      getApiBaseUrl: () => "https://custom.synch.test",
+      getOrganizationRole: () => null,
+      ensureSubscriptionStatusCheck,
+    });
+
+    expect(ensureSubscriptionStatusCheck).not.toHaveBeenCalled();
+    expect(getSettingNames()).not.toContain(t("subscription.label"));
+  });
+
   it("hides subscription settings for custom API servers", () => {
     const ensureSubscriptionStatusCheck = vi.fn(async () => {});
     openConnectedSettingsTab({
@@ -426,9 +643,11 @@ describe("SynchSettingTab", () => {
     expect(openUpgradePage).toHaveBeenCalledTimes(1);
   });
 
-  it("opens billing management from paid subscription settings", async () => {
+  it("shows Starter with Upgrade to Plus and Manage subscription buttons", async () => {
+    const openUpgradePage = vi.fn();
     const openBillingManagementPage = vi.fn();
     openConnectedSettingsTab({
+      getOrganizationRole: () => "admin",
       getSubscriptionStatus: () => ({
         state: "loaded",
         planId: "starter",
@@ -438,13 +657,40 @@ describe("SynchSettingTab", () => {
         cancelAtPeriodEnd: false,
         periodEnd: "2026-05-09T00:00:00.000Z",
       }),
+      openUpgradePage,
       openBillingManagementPage,
     });
 
     expect(getSettingDescriptions()).toContain(t("subscription.starterPlan"));
+    const upgradeToPlusButton = findButton(t("subscription.upgradeToPlus"));
+    expect(upgradeToPlusButton?.cta).toBe(true);
+    await upgradeToPlusButton?.click();
+    expect(openUpgradePage).toHaveBeenCalledTimes(1);
+
     const manageButton = findButton(t("subscription.manage"));
     await manageButton?.click();
+    expect(openBillingManagementPage).toHaveBeenCalledTimes(1);
+  });
 
+  it("shows Plus with Manage subscription only", async () => {
+    const openBillingManagementPage = vi.fn();
+    openConnectedSettingsTab({
+      getSubscriptionStatus: () => ({
+        state: "loaded",
+        planId: "plus",
+        billingInterval: "monthly",
+        active: true,
+        status: "active",
+        cancelAtPeriodEnd: false,
+        periodEnd: "2026-05-09T00:00:00.000Z",
+      }),
+      openBillingManagementPage,
+    });
+
+    expect(getSettingDescriptions()).toContain(t("subscription.plusPlan"));
+    expect(findButton(t("subscription.upgradeToPlus"))).toBeUndefined();
+    const manageButton = findButton(t("subscription.manage"));
+    await manageButton?.click();
     expect(openBillingManagementPage).toHaveBeenCalledTimes(1);
   });
 
@@ -524,47 +770,6 @@ describe("SynchSettingTab", () => {
     expect(updateApiBaseUrl).not.toHaveBeenCalled();
   });
 
-  it("hides the sign-in button and shows sign out when already signed in", () => {
-    openSettingsTab({ hasAuthenticatedSession: () => true, isDeviceLoginInProgress: () => false });
-
-    const labels = buttonTexts();
-    expect(labels).not.toContain(t("auth.signInOnThisDevice"));
-    expect(labels).not.toContain(t("auth.openSignInAgain"));
-    expect(labels).not.toContain(t("cancel"));
-    expect(labels).toContain(t("auth.signOut"));
-  });
-
-  it("does not own remote storage usage watching while visible", () => {
-    const watchStorageStatus = vi.fn();
-    const unwatchStorageStatus = vi.fn();
-    const tab = openConnectedSettingsTab({ watchStorageStatus, unwatchStorageStatus });
-    tab.open();
-    tab.hide();
-
-    expect(watchStorageStatus).not.toHaveBeenCalled();
-    expect(unwatchStorageStatus).not.toHaveBeenCalled();
-  });
-
-  it("does not watch remote storage usage when a hidden settings tab refreshes", () => {
-    const watchStorageStatus = vi.fn();
-    const tab = createConnectedSettingsTab({ watchStorageStatus });
-
-    tab.refresh();
-
-    expect(watchStorageStatus).toHaveBeenCalledTimes(0);
-  });
-
-  it("does not watch remote storage usage without a connected vault", () => {
-    const watchStorageStatus = vi.fn();
-    openSettingsTab({
-      hasAuthenticatedSession: () => true,
-      hasConnectedRemoteVault: () => false,
-      watchStorageStatus,
-    });
-
-    expect(watchStorageStatus).toHaveBeenCalledTimes(0);
-  });
-
   // Obsidian's declarative settings renderer only keeps the DOM nodes it
   // tracks: after each render pass the group's children are reset to the
   // definitions' settingEls, so content rendered outside the provided row
@@ -619,7 +824,6 @@ describe("SynchSettingTab", () => {
     const definitions = tab.getSettingDefinitions();
     const names = flattenDefinitions(definitions).map((item) => "name" in item ? item.name : item.heading);
 
-    expect(definitions.length).toBeGreaterThan(0);
     expect(names).toEqual(
       expect.arrayContaining([
         t("sync.label"),

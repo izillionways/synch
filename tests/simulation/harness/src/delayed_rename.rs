@@ -2,18 +2,14 @@
 use super::*;
 
 fn notify(world: &World, destination: &str, included: bool) -> Result<()> {
-    let outcome = world.clock.run(world.devices[0].observe(
+    world.clock.run(world.devices[0].observe(
         destination,
         Change::Rename {
             old_path: "a.md".into(),
             from_included: included,
             has_file: true,
         },
-    ));
-    match outcome {
-        Err(Error::IgnoredEdit) => Ok(()),
-        other => other,
-    }
+    ))
 }
 
 #[test]
@@ -37,14 +33,12 @@ fn a_delayed_watcher_cannot_attach_history_to_an_independent_draft() -> Result<(
         notify(&world, "b.md", included)?;
         world.push(0)?;
         world.pull_all()?;
-        assert_ne!(world.verify_store(1)?["b.md"], original);
-        let files = world.files(1);
-        assert_eq!(files["b.md"], b"independent");
+        let mut expected = vec![("b.md", b"independent".as_slice())];
         if ambiguous {
-            assert_eq!(files["c.md"], b"actual edited move");
+            expected.push(("c.md", b"actual edited move"));
         }
-        assert_eq!(files.len(), if ambiguous { 2 } else { 1 });
-        assert_eq!(world.verify_store(0)?, world.verify_store(1)?);
+        let ids = world.expect_files(&expected)?;
+        assert_ne!(ids["b.md"], original);
     }
     Ok(())
 }
